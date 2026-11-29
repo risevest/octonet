@@ -32,7 +32,7 @@ The following are required for the best use of Octonet:
 To install Octonet, run the following command in your terminal
 
 ```bash
-yarn install --save @risemaxi/octonet reflect-metadata
+yarn add @risemaxi/octonet reflect-metadata
 ```
 
 To upgrade to a specific version run this command
@@ -67,9 +67,9 @@ yarn upgrade @risemaxi/octonet --latest
 
 Below are links to detailed explanations to the various features of Octonet as well as practical examples:
 
-- [HTTP (Interservice Comunication)](docs/HTTP.md)
+- [HTTP (Interservice Communication)](docs/HTTP.md)
 - [NatsConsumer (subscribing to Nats topics)](docs/Consumer.md)
-- [QueueManager (subscribing to RabbitMQ queues)](docs/Manager.md)
+- [RabbitMQ (publishing and consuming messages)](docs/AMQP.md)
 - [Authentication](docs/Authentication.md)
 - [Logging & Tracing](docs/Logging.md)
 - [Job Scheduling](docs/Jobs.md)
