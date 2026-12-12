@@ -19,6 +19,7 @@ const logger = new Logger({
 
 const durable = durableName("retries", "octonet", "retries.work");
 const preserveDurable = durableName("retries", "octonet", "retries.preserve");
+const cappedDurable = durableName("retries", "octonet", "retries.capped");
 const batchSize = 5;
 
 let publisher: NatsPublisher;
@@ -40,6 +41,16 @@ beforeAll(async () => {
     deliver_policy: DeliverPolicy.New,
     filter_subject: "retries.preserve"
   });
+  // an existing durable capped below the configured max_deliver (3): the server stops after
+  // 2 deliveries, so we must give up and dead-letter on attempt 2, not wait for a third
+  await jm.consumers.add("retries", {
+    durable_name: cappedDurable,
+    ack_policy: AckPolicy.Explicit,
+    ack_wait: nanos(30_000),
+    deliver_policy: DeliverPolicy.New,
+    max_deliver: 2,
+    filter_subject: "retries.capped"
+  });
 
   const consumer = new Consumers(container);
   await consumer.start(natsConn, logger, {
@@ -54,6 +65,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await jm.streams.delete("retries");
+  await jm.streams.delete("retries_dead");
   await natsConn.close();
 });
 
@@ -81,13 +93,31 @@ describe("Consumer retries", () => {
     expect(info.config.ack_wait).to.eq(nanos(30_000));
   });
 
+  it("should give up at an existing durable's lower limit, not the configured one", async () => {
+    const id = faker.datatype.uuid();
+    await publisher.publish("retries.capped", { id, retry: true });
+
+    await sleep(1000);
+
+    // durable caps deliveries at 2, so the handler sees max_attempts 2 and is dead-lettered
+    // on attempt 2 rather than silently stopping with no give-up
+    expect(callsFor(id).map(c => c.args[1])).to.deep.eq([
+      { attempt: 1, max_attempts: 2 },
+      { attempt: 2, max_attempts: 2 }
+    ]);
+
+    const dead = await jm.streams.getMessage("retries_dead", { last_by_subj: "retries_dead.retries.capped" });
+    expect(JSONCodec().decode(dead.data)).to.deep.eq({ id, retry: true });
+  });
+
   it("should stop redelivering a RetryError message after max_deliver and dead-letter it", async () => {
     const id = faker.datatype.uuid();
     await publisher.publish("retries.work", { id, retry: true });
 
     await sleep(1000);
 
-    const dead = await jm.streams.getMessage("retries", { last_by_subj: "retries.dead.retries_work" });
+    // exhausted messages land on a dedicated dead-letter stream, keyed by their real subject
+    const dead = await jm.streams.getMessage("retries_dead", { last_by_subj: "retries_dead.retries.work" });
     expect(JSONCodec().decode(dead.data)).to.deep.eq({ id, retry: true });
 
     const attempts = callsFor(id).map(c => c.args[1]);

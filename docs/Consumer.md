@@ -217,7 +217,7 @@ await consumers.start(nats, logger, {
 - `backoff` (default `["10s", "1m", "5m", "15m"]`): the delay before each redelivery. The last delay is reused once the list runs out.
 - `timeout`: how long JetStream waits for an ack before it redelivers. This only kicks in when a handler hangs or the process dies. Requested retries use `backoff`.
 
-On `RetryError` the message is nak'd with the next delay. On the last attempt it is republished to `<stream>.dead.<topic>` on the same stream — so it can be inspected or replayed, mirroring AMQP's `<QUEUE>_DEAD` — and then terminated with an error log.
+On `RetryError` the message is nak'd with the next delay. On the last attempt it is republished — with its original subject and headers — to a dedicated `<stream>_dead` stream, so it can be inspected or replayed (mirroring AMQP's `<QUEUE>_DEAD`) without any subscriber on the source stream picking it back up, and only then terminated. If that dead-letter publish fails the message is redelivered rather than dropped. The `<stream>_dead` stream is created on start with the same storage as its source stream. When a durable already exists with a lower `max_deliver` than configured, octonet gives up at the durable's real limit so the message is still dead-lettered rather than silently stopped.
 
 Durables that already exist are attached to as they are: octonet never rewrites a running consumer's `max_deliver`/`ack_wait`, so upgrading doesn't silently change its retry behaviour. Only newly-created durables get the configured limits; to apply new limits to an existing durable, update it yourself (or delete it so it is recreated). A `max_deliver` of `0` or less means unlimited deliveries.
 

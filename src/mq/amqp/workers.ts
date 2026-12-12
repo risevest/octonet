@@ -12,6 +12,8 @@ export const groupKey = Symbol.for("amqp.job.groups");
 export const handlerKey = Symbol.for("amqp.job.handler");
 
 const attemptHeader = "x-octonet-attempt";
+const publishIdHeader = "x-octonet-publish-id";
+const reservedQueue = /_(RETRY_\d+|DEAD)$/;
 const defaultMaxAttempts = 5;
 const defaultBackoff = ["10s", "1m", "5m", "15m"];
 
@@ -54,6 +56,8 @@ export class Workers {
   private conn: Connection;
   private channel: ConfirmChannel;
   private commands = new Map<string, Function>();
+  private returns = new Set<string>();
+  private publishSeq = 0;
 
   /**
    * Build up the command handlers. Each command runs their group middleware first
@@ -98,6 +102,15 @@ export class Workers {
     this.channel = await this.conn.createConfirmChannel();
     this.connected = true;
 
+    // mandatory publishes the broker can't route to a queue come back as returns; record
+    // them so a copy that is confirmed but discarded is still treated as a failure
+    this.channel.on("return", msg => {
+      const id = msg.properties.headers?.[publishIdHeader];
+      if (id) {
+        this.returns.add(id);
+      }
+    });
+
     this.conn.on("error", err => {
       this.connected = false;
       logger.error(err);
@@ -114,6 +127,11 @@ export class Workers {
 
     for (const [job, handler] of this.commands.entries()) {
       const queue = job.split(".").join("_").toUpperCase();
+      if (reservedQueue.test(queue)) {
+        throw new Error(
+          `command "${job}" maps to reserved queue ${queue}; rename it so it can't collide with octonet's _RETRY_<ms>/_DEAD queues`
+        );
+      }
       const wrapped = wrapHandler(queue, logger, handler);
       await this.channel.assertQueue(queue, { durable: true });
       await this.assertRetryQueues(queue, backoff);
@@ -189,14 +207,21 @@ export class Workers {
   }
 
   /**
-   * Publish to `target` and wait for the broker to confirm it, so the caller can safely
-   * ack the original only after the copy is durably accepted.
+   * Publish to `target` and wait for the broker to confirm it, so the caller can safely ack
+   * the original only after the copy is durably accepted. Publishing is `mandatory`: if the
+   * target queue is gone the broker returns the message instead of silently dropping it, and
+   * a return for this publish is treated as a failure even though the confirm still fires.
    */
   private publish(target: string, content: Buffer, headers: Record<string, unknown>): Promise<void> {
+    const id = `${++this.publishSeq}`;
+    const withId = { ...headers, [publishIdHeader]: id };
     return new Promise((resolve, reject) => {
-      this.channel.sendToQueue(target, content, { headers, persistent: true }, err => {
+      this.channel.sendToQueue(target, content, { headers: withId, persistent: true, mandatory: true }, err => {
         if (err) {
+          this.returns.delete(id);
           reject(err);
+        } else if (this.returns.delete(id)) {
+          reject(new Error(`job copy to ${target} was unroutable`));
         } else {
           resolve();
         }

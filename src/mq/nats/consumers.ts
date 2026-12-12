@@ -1,6 +1,15 @@
 import { Container } from "inversify";
 import ms from "ms";
-import { JSONCodec, JetStreamClient, JetStreamPullSubscription, JsMsg, NatsConnection, consumerOpts } from "nats";
+import {
+  JSONCodec,
+  JetStreamClient,
+  JetStreamManager,
+  JetStreamPullSubscription,
+  JsMsg,
+  NatsConnection,
+  StorageType,
+  consumerOpts
+} from "nats";
 
 import { Logger } from "../../logging/logger";
 import { RetryError } from "../../retry";
@@ -79,7 +88,8 @@ export class Consumers {
     const manager = await nats.jetstreamManager();
     const client = nats.jetstream();
     for (const stream of this.streams) {
-      await manager.streams.info(stream);
+      const info = await manager.streams.info(stream);
+      await ensureDeadStream(manager, stream, info.config.storage);
     }
 
     const ackWait = ms(cfg.timeout);
@@ -106,10 +116,14 @@ export class Consumers {
       // existing durables are attached to as they are: we never rewrite a running
       // consumer's limits, so upgrading octonet doesn't silently change its retry behaviour
       const sub = await client.pullSubscribe(topic, opts);
+      // an existing durable keeps its own max_deliver, which may differ from the config;
+      // gate and report on the limit that actually applies so we dead-letter on the real
+      // last delivery instead of waiting for a redelivery the server will never make
+      const limit = await effectiveLimit(manager, stream, durable, maxDeliver);
       const done = pullSmart(cfg.batch_size, sub);
-      const retry = { max_deliver: maxDeliver, backoff };
-      const deadLetter = deadLetterFor(client, stream, topic);
-      runSub(sub, wrapHandler(topic, logger, handler, maxDeliver), done, retry, logger.child({ topic }), deadLetter);
+      const retry = { max_deliver: limit, backoff };
+      const deadLetter = deadLetterFor(client, stream);
+      runSub(sub, wrapHandler(topic, logger, handler, limit), done, retry, logger.child({ topic }), deadLetter);
 
       // first pull 😁
       sub.pull({ batch: cfg.batch_size });
@@ -144,14 +158,59 @@ function parseBackoff(input?: string[]): number[] {
   });
 }
 
+function deadStreamName(stream: string) {
+  return `${stream}_dead`;
+}
+
 /**
- * Build the dead-letter publisher for a topic. Exhausted messages are republished to
- * `<stream>.dead.<topic>` on the same stream so they can be inspected or replayed,
- * mirroring AMQP's `<QUEUE>_DEAD`.
+ * Ensure the dead-letter stream for `stream` exists, created with the same storage so it
+ * survives the same way. Exhausted messages go here rather than back into the source
+ * stream, so no subscriber — not even a `>` or `*.*` wildcard — can pick one up and
+ * reprocess it into an endless loop.
  */
-function deadLetterFor(client: JetStreamClient, stream: string, topic: string) {
-  const subject = `${stream}.dead.${topic.replace(/[.*>]/g, "_")}`;
-  return (event: JsMsg) => client.publish(subject, event.data);
+async function ensureDeadStream(manager: JetStreamManager, stream: string, storage: StorageType) {
+  const name = deadStreamName(stream);
+  try {
+    await manager.streams.info(name);
+  } catch (err) {
+    if (err.code === "404") {
+      await manager.streams.add({ name, subjects: [`${name}.>`], storage });
+      return;
+    }
+
+    throw err;
+  }
+}
+
+/**
+ * Build the dead-letter publisher for a stream. An exhausted message is republished to
+ * `<stream>_dead.<original subject>` on the dedicated dead-letter stream, keeping its real
+ * subject and headers so the original routing can be recovered on replay, mirroring AMQP's
+ * `<QUEUE>_DEAD`.
+ */
+function deadLetterFor(client: JetStreamClient, stream: string) {
+  const deadStream = deadStreamName(stream);
+  return (event: JsMsg) => client.publish(`${deadStream}.${event.subject}`, event.data, { headers: event.headers });
+}
+
+/**
+ * The number of deliveries that will actually happen, used both for the give-up gate and
+ * the `max_attempts` handlers see. An existing durable keeps its own `max_deliver`, which
+ * can differ from the configured value, so take the smaller positive limit: a durable
+ * capped below the config would otherwise stop delivering before we ever dead-letter.
+ */
+async function effectiveLimit(manager: JetStreamManager, stream: string, durable: string, configured: number) {
+  try {
+    const { config } = await manager.consumers.info(stream, durable);
+    const actual = config.max_deliver;
+    if (actual > 0 && configured > 0) {
+      return Math.min(actual, configured);
+    }
+
+    return actual > 0 ? actual : configured;
+  } catch (err) {
+    return configured;
+  }
 }
 
 async function runSub(
@@ -182,15 +241,21 @@ async function runSub(
 }
 
 /**
- * Move an exhausted message to its dead-letter subject, then terminate it so the server
- * stops redelivering. A failed dead-letter publish is logged rather than thrown, so one
- * poison message can't wedge the subscription loop.
+ * Move an exhausted message to its dead-letter stream, then terminate it so the server
+ * stops redelivering. The message is terminated only once the dead-letter publish is
+ * confirmed; if that publish fails the message is nak'd instead of dropped, so it is never
+ * lost with nothing in the dead-letter path.
  */
 async function giveUp(event: JsMsg, deadLetter: (event: JsMsg) => Promise<unknown>, logger: Logger) {
   try {
     await deadLetter(event);
   } catch (err) {
-    logger.error(err, { subject: event.subject, message: "could not move exhausted message to its dead-letter subject" });
+    logger.error(err, {
+      subject: event.subject,
+      message: "could not move exhausted message to its dead-letter stream, redelivering instead of dropping"
+    });
+    event.nak();
+    return;
   }
 
   logger.error(new Error("retries exhausted, giving up"), {

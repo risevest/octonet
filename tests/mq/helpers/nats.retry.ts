@@ -22,4 +22,13 @@ export class RetryConsumer {
   // only registered so an existing durable exists to attach to; never published to
   @subscribe("preserve")
   preserve(_data: Work) {}
+
+  // attaches to a durable pre-created with a lower max_deliver than the configured one
+  @subscribe("capped")
+  capped(data: Work, info: DeliveryInfo) {
+    work(data, info);
+    if (data.retry) {
+      throw new RetryError();
+    }
+  }
 }
