@@ -198,3 +198,43 @@ const logger = new Logger({
   await publisher.publish("wallet.withdraw", 100);
 })();
 ```
+
+## Retries
+
+A subscriber asks for a message to be redelivered by throwing `RetryError`. Any other error acks the message and drops it.
+
+```ts
+await consumers.start(nats, logger, {
+  namespace: "wallets",
+  batch_size: 10,
+  timeout: "1m",
+  max_deliver: 5,
+  backoff: ["10s", "1m", "5m", "15m"]
+});
+```
+
+- `max_deliver` (default `5`): how many times a message is delivered before it is given up on.
+- `backoff` (default `["10s", "1m", "5m", "15m"]`): the delay before each redelivery. The last delay is reused once the list runs out.
+- `timeout`: how long JetStream waits for an ack before it redelivers. This only kicks in when a handler hangs or the process dies. Requested retries use `backoff`.
+
+On `RetryError` the message is nak'd with the next delay. On the last delivery it is republished — with its original subject and application headers (`Nats-*` control headers are dropped) — to a dedicated `<stream>_dead` stream, so it can be inspected or replayed (mirroring AMQP's `<QUEUE>_DEAD`) without any subscriber on the source stream picking it back up, and only then terminated. The dead-letter publish is retried; if every attempt fails the message is left unacknowledged in the source stream and must be recovered manually (resetting the consumer), since JetStream will not redeliver it once `max_deliver` is reached. The `<stream>_dead` stream is created on start with the same storage as its source stream.
+
+octonet enforces each durable's own server-side `max_deliver`, so a message is dead-lettered on the durable's real last delivery. An existing durable — including one with unlimited (`-1`) redelivery — is never rewritten and keeps its server-side limit on upgrade; the configured `max_deliver` applies only to durables octonet creates. The configured `backoff`, on the other hand, is applied in the subscription loop and so governs redelivery timing for **every** subscriber, existing durables included. A service that wants a different delivery limit on an existing durable must update or recreate it, and a service relying on unlimited redelivery must set `max_deliver` explicitly (and recreate the durable) if it wants bounding.
+
+Durables that already exist are attached to as they are: octonet never rewrites a running consumer's `max_deliver`/`ack_wait`, so upgrading doesn't silently change its retry behaviour. Only newly-created durables get the configured limits; to apply new limits to an existing durable, update it yourself (or delete it so it is recreated). A `max_deliver` of `0` or less means unlimited deliveries.
+
+Subscribers receive the delivery details as a second argument, so the last attempt can be handled explicitly:
+
+```ts
+@subscribe("debit.completed")
+async debitCompleted(data: DebitEvent, { attempt, max_attempts }: DeliveryInfo) {
+  try {
+    await this.requests.complete(data.id);
+  } catch (err) {
+    if (attempt === max_attempts) {
+      await this.requests.recordFailure(data.id, err);
+    }
+    throw new RetryError(err);
+  }
+}
+```
