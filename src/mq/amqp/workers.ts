@@ -176,11 +176,11 @@ export class Workers {
         const attempt = (Number.isInteger(previous) && previous >= 0 ? previous : 0) + 1;
         try {
           await wrapped(msg, { attempt, max_attempts: this.maxAttempts });
-          channel.ack(msg);
+          settle(() => channel.ack(msg), logger, queue);
         } catch (err) {
           if (!(err instanceof RetryError)) {
             // normal errors drop the job
-            channel.ack(msg);
+            settle(() => channel.ack(msg), logger, queue);
             return;
           }
 
@@ -188,10 +188,10 @@ export class Workers {
             // copy to a retry/dead queue and ack the original only once the broker
             // confirms the copy, so a failed publish can never silently lose the job
             await this.requeue(channel, queue, msg, attempt, logger);
-            channel.ack(msg);
+            settle(() => channel.ack(msg), logger, queue);
           } catch (pubErr) {
             logger.error(pubErr, { queue, attempt, message: "could not requeue job, redelivering" });
-            channel.nack(msg, false, true);
+            settle(() => channel.nack(msg, false, true), logger, queue);
           }
         }
       });
@@ -295,6 +295,19 @@ export class Workers {
         }
       });
     });
+  }
+}
+
+/**
+ * Run a channel settlement (`ack`/`nack`) that must never throw out of the async consume
+ * callback. A closed channel — e.g. mid-reconnect — makes these throw; swallow it, since
+ * RabbitMQ requeues a channel's unacked deliveries once the consumers are rebuilt.
+ */
+function settle(op: () => void, logger: Logger, queue: string) {
+  try {
+    op();
+  } catch (err) {
+    logger.error(err, { queue, message: "could not settle delivery; it will be redelivered on reconnect" });
   }
 }
 

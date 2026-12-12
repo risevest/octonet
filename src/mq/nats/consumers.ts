@@ -224,20 +224,20 @@ function forwardableHeaders(src?: MsgHdrs): MsgHdrs | undefined {
 }
 
 /**
- * The number of deliveries that will actually happen, used both for the give-up gate and
- * the `max_attempts` handlers see. An existing durable keeps its own `max_deliver`, which
- * can differ from the configured value, so take the smaller positive limit: a durable
- * capped below the config would otherwise stop delivering before we ever dead-letter.
+ * The number of deliveries that will actually happen, used both for the give-up gate and the
+ * `max_attempts` handlers see. This is the durable's own `max_deliver` — the value we set when we
+ * created it, or the preserved value of a pre-existing durable (which we never rewrite) — so the
+ * gate matches the server's real delivery budget. `configured` is only a fallback if the lookup
+ * fails.
  */
 async function effectiveLimit(manager: JetStreamManager, stream: string, durable: string, configured: number) {
   try {
     const { config } = await manager.consumers.info(stream, durable);
-    const actual = config.max_deliver;
-    if (actual > 0 && configured > 0) {
-      return Math.min(actual, configured);
-    }
-
-    return actual > 0 ? actual : configured;
+    // the durable's own server-side limit is the real delivery budget: the value we set on a
+    // durable we just created, or the preserved value of one that already existed — including an
+    // unlimited (-1) durable, which we never silently cap. Gating on it means we dead-letter on
+    // the actual last delivery and never wait for one the server won't make.
+    return config.max_deliver;
   } catch (err) {
     return configured;
   }
