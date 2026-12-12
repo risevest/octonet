@@ -1,14 +1,19 @@
-import { Channel, Connection, ConsumeMessage, connect } from "amqplib";
+import { ConfirmChannel, Connection, ConsumeMessage, connect } from "amqplib";
 import { Container } from "inversify";
+import ms from "ms";
 
 import { Logger } from "../../logging/logger";
 import { RetryError } from "../../retry";
 import { dateReviver } from "../../strings";
 import { groupDecorator, handlerDecorator, parseHandlers } from "../decorators";
-import { collapse } from "../handlers";
+import { DeliveryInfo, collapse } from "../handlers";
 
 export const groupKey = Symbol.for("amqp.job.groups");
 export const handlerKey = Symbol.for("amqp.job.handler");
+
+const attemptHeader = "x-octonet-attempt";
+const defaultMaxAttempts = 5;
+const defaultBackoff = ["10s", "1m", "5m", "15m"];
 
 /**
  * Declares a class has command handlers
@@ -26,12 +31,28 @@ export const worker = groupDecorator(groupKey);
 export const command = handlerDecorator(handlerKey);
 
 /**
+ * Configuration for retrying jobs whose handlers throw `RetryError`
+ */
+export interface RetryConfig {
+  /**
+   * maximum number of times a job is run before it is moved to its `_DEAD` queue.
+   * Defaults to 5
+   */
+  max_attempts?: number;
+  /**
+   * delays in `ms` format before each rerun of the job. The last delay is reused
+   * once the list runs out. Defaults to ["10s", "1m", "5m", "15m"]
+   */
+  backoff?: string[];
+}
+
+/**
  * Link workers and their corresponding commands to rabbitmq.
  */
 export class Workers {
   private connected: boolean;
   private conn: Connection;
-  private channel: Channel;
+  private channel: ConfirmChannel;
   private commands = new Map<string, Function>();
 
   /**
@@ -52,16 +73,18 @@ export class Workers {
    * @param url AMQP connection string
    * @param logger for keeping track of workers
    * @param parallel how many jobs requests to receive simultaneously
+   * @param retry how to retry jobs that throw `RetryError`
    */
-  async start(url: string, logger: Logger, parallel?: number): Promise<void>;
+  async start(url: string, logger: Logger, parallel?: number, retry?: RetryConfig): Promise<void>;
   /**
    * Connect the handlers to their AMQP queues.
    * @param conn AMQP connection managed externally
    * @param logger for keeping track of workers
    * @param parallel how many jobs requests to receive simultaneously
+   * @param retry how to retry jobs that throw `RetryError`
    */
-  async start(conn: Connection, logger: Logger, parallel?: number): Promise<void>;
-  async start(connUrl: string | Connection, logger: Logger, parallel = 5): Promise<void> {
+  async start(conn: Connection, logger: Logger, parallel?: number, retry?: RetryConfig): Promise<void>;
+  async start(connUrl: string | Connection, logger: Logger, parallel = 5, retry: RetryConfig = {}): Promise<void> {
     if (typeof connUrl === "string") {
       this.conn = await connect(connUrl);
       this.conn.on("error", err => {
@@ -71,7 +94,8 @@ export class Workers {
       this.conn = connUrl;
     }
 
-    this.channel = await this.conn.createChannel();
+    // a confirm channel so a requeue can be acked only after the broker confirms the copy
+    this.channel = await this.conn.createConfirmChannel();
     this.connected = true;
 
     this.conn.on("error", err => {
@@ -85,26 +109,99 @@ export class Workers {
 
     await this.channel.prefetch(parallel);
 
+    const maxAttempts = retry.max_attempts ?? defaultMaxAttempts;
+    const backoff = parseBackoff(retry.backoff);
+
     for (const [job, handler] of this.commands.entries()) {
       const queue = job.split(".").join("_").toUpperCase();
       const wrapped = wrapHandler(queue, logger, handler);
-      this.channel.assertQueue(queue, { durable: true });
+      await this.channel.assertQueue(queue, { durable: true });
+      await this.assertRetryQueues(queue, backoff);
+
       this.channel.consume(queue, async msg => {
         if (msg === null) {
           return;
         }
 
+        const attempt = (msg.properties.headers?.[attemptHeader] ?? 0) + 1;
         try {
-          await wrapped(msg);
+          await wrapped(msg, { attempt, max_attempts: maxAttempts });
           this.channel.ack(msg);
         } catch (err) {
           if (!(err instanceof RetryError)) {
+            // normal errors drop the job
             this.channel.ack(msg);
+            return;
           }
-          // no-op for normal errors
+
+          try {
+            // copy to a retry/dead queue and ack the original only once the broker
+            // confirms the copy, so a failed publish can never silently lose the job
+            await this.requeue(queue, msg, attempt, maxAttempts, backoff, logger);
+            this.channel.ack(msg);
+          } catch (pubErr) {
+            logger.error(pubErr, { queue, attempt, message: "could not requeue job, redelivering" });
+            this.channel.nack(msg, false, true);
+          }
         }
       });
     }
+  }
+
+  /**
+   * Create the delay queues that send jobs back to `queue` once they expire, and
+   * the dead queue for jobs that run out of attempts.
+   */
+  private async assertRetryQueues(queue: string, backoff: number[]) {
+    for (const delay of new Set(backoff)) {
+      await this.channel.assertQueue(retryQueue(queue, delay), {
+        durable: true,
+        messageTtl: delay,
+        deadLetterExchange: "",
+        deadLetterRoutingKey: queue
+      });
+    }
+
+    await this.channel.assertQueue(deadQueue(queue), { durable: true });
+  }
+
+  private async requeue(
+    queue: string,
+    msg: ConsumeMessage,
+    attempt: number,
+    maxAttempts: number,
+    backoff: number[],
+    logger: Logger
+  ) {
+    let target: string;
+    // a non-positive max_attempts means "unlimited", so never give up on the job
+    if (maxAttempts > 0 && attempt >= maxAttempts) {
+      target = deadQueue(queue);
+      logger.error(new Error("retries exhausted, moving job to dead queue"), { queue, attempt });
+    } else if (backoff.length === 0) {
+      target = queue;
+    } else {
+      target = retryQueue(queue, backoff[Math.min(attempt, backoff.length) - 1]);
+    }
+
+    const headers = { ...msg.properties.headers, [attemptHeader]: attempt };
+    await this.publish(target, msg.content, headers);
+  }
+
+  /**
+   * Publish to `target` and wait for the broker to confirm it, so the caller can safely
+   * ack the original only after the copy is durably accepted.
+   */
+  private publish(target: string, content: Buffer, headers: Record<string, unknown>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.channel.sendToQueue(target, content, { headers, persistent: true }, err => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    });
   }
 
   /**
@@ -129,14 +226,38 @@ export class Workers {
   }
 }
 
+/**
+ * Parse `ms`-format backoff delays into milliseconds, falling back to the default when
+ * none are given and rejecting values that don't parse to a positive number.
+ */
+function parseBackoff(input?: string[]): number[] {
+  const source = input && input.length > 0 ? input : defaultBackoff;
+  return source.map(t => {
+    const delay = ms(t);
+    if (!Number.isFinite(delay) || delay <= 0) {
+      throw new Error(`invalid backoff delay: ${t}`);
+    }
+
+    return delay;
+  });
+}
+
+function retryQueue(queue: string, delay: number) {
+  return `${queue}_RETRY_${delay}`;
+}
+
+function deadQueue(queue: string) {
+  return `${queue}_DEAD`;
+}
+
 function wrapHandler(queue: string, logger: Logger, handler: Function) {
   const childLogger = logger.child({ queue });
 
-  return async function (msg: ConsumeMessage) {
+  return async function (msg: ConsumeMessage, info: DeliveryInfo) {
     const data = JSON.parse(msg.content.toString(), dateReviver);
     childLogger.log({ data });
     try {
-      await handler(data);
+      await handler(data, info);
     } catch (err) {
       childLogger.error(err, { data });
       throw err;
