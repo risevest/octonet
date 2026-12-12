@@ -3,7 +3,7 @@ import "reflect-metadata";
 import { faker } from "@faker-js/faker";
 import { expect } from "chai";
 import { Container } from "inversify";
-import { AckPolicy, DeliverPolicy, JetStreamManager, NatsConnection, StorageType, connect, nanos } from "nats";
+import { AckPolicy, DeliverPolicy, JSONCodec, JetStreamManager, NatsConnection, StorageType, connect, nanos } from "nats";
 import sinon from "sinon";
 
 import { Consumers, Logger, NatsPublisher, defaultSerializers } from "../../src";
@@ -18,6 +18,7 @@ const logger = new Logger({
 });
 
 const durable = durableName("retries", "octonet", "retries.work");
+const preserveDurable = durableName("retries", "octonet", "retries.preserve");
 const batchSize = 5;
 
 let publisher: NatsPublisher;
@@ -30,13 +31,14 @@ beforeAll(async () => {
   jm = await natsConn.jetstreamManager();
 
   await jm.streams.add({ name: "retries", storage: StorageType.Memory, subjects: ["retries.>"] });
-  // simulate a durable created by an older octonet: unlimited deliveries
+  // simulate a durable created by an older octonet: unlimited deliveries. It must be
+  // left untouched when the consumer starts (new octonet never rewrites existing durables).
   await jm.consumers.add("retries", {
-    durable_name: durable,
+    durable_name: preserveDurable,
     ack_policy: AckPolicy.Explicit,
     ack_wait: nanos(30_000),
     deliver_policy: DeliverPolicy.New,
-    filter_subject: "retries.work"
+    filter_subject: "retries.preserve"
   });
 
   const consumer = new Consumers(container);
@@ -64,18 +66,29 @@ function callsFor(id: string) {
 }
 
 describe("Consumer retries", () => {
-  it("should update an existing durable to the configured limits", async () => {
+  it("should create a new durable with the configured limits", async () => {
     const info = await jm.consumers.info("retries", durable);
 
     expect(info.config.max_deliver).to.eq(3);
     expect(info.config.ack_wait).to.eq(nanos(60_000));
   });
 
-  it("should stop redelivering a RetryError message after max_deliver", async () => {
+  it("should not rewrite a durable that already exists", async () => {
+    const info = await jm.consumers.info("retries", preserveDurable);
+
+    // unchanged from how the older octonet created it: unlimited deliveries, 30s ack wait
+    expect(info.config.max_deliver).to.eq(-1);
+    expect(info.config.ack_wait).to.eq(nanos(30_000));
+  });
+
+  it("should stop redelivering a RetryError message after max_deliver and dead-letter it", async () => {
     const id = faker.datatype.uuid();
     await publisher.publish("retries.work", { id, retry: true });
 
     await sleep(1000);
+
+    const dead = await jm.streams.getMessage("retries", { last_by_subj: "retries.dead.retries_work" });
+    expect(JSONCodec().decode(dead.data)).to.deep.eq({ id, retry: true });
 
     const attempts = callsFor(id).map(c => c.args[1]);
     expect(attempts).to.deep.eq([

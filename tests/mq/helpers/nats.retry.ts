@@ -18,4 +18,8 @@ export class RetryConsumer {
       throw new RetryError();
     }
   }
+
+  // only registered so an existing durable exists to attach to; never published to
+  @subscribe("preserve")
+  preserve(_data: Work) {}
 }
