@@ -7,6 +7,7 @@ import { RetryError } from "../../retry";
 import { dateReviver } from "../../strings";
 import { groupDecorator, handlerDecorator, parseHandlers } from "../decorators";
 import { DeliveryInfo, collapse } from "../handlers";
+import { reconnectDelay } from "./factory";
 
 export const groupKey = Symbol.for("amqp.job.groups");
 export const handlerKey = Symbol.for("amqp.job.handler");
@@ -53,11 +54,14 @@ export interface RetryConfig {
  */
 export class Workers {
   private connected: boolean;
+  private stopping = false;
   private conn: Connection;
   private channel: ConfirmChannel;
   private commands = new Map<string, Function>();
   private returns = new Set<string>();
   private publishSeq = 0;
+  private maxAttempts = defaultMaxAttempts;
+  private backoff: number[] = defaultBackoff.map(t => ms(t));
 
   /**
    * Build up the command handlers. Each command runs their group middleware first
@@ -73,7 +77,8 @@ export class Workers {
   }
 
   /**
-   * Connect the handlers to their AMQP queues.
+   * Connect the handlers to their AMQP queues. The workers reconnect and resume
+   * consuming when RabbitMQ drops the connection.
    * @param url AMQP connection string
    * @param logger for keeping track of workers
    * @param parallel how many jobs requests to receive simultaneously
@@ -89,41 +94,65 @@ export class Workers {
    */
   async start(conn: Connection, logger: Logger, parallel?: number, retry?: RetryConfig): Promise<void>;
   async start(connUrl: string | Connection, logger: Logger, parallel = 5, retry: RetryConfig = {}): Promise<void> {
+    this.maxAttempts = retry.max_attempts ?? defaultMaxAttempts;
+    this.backoff = parseBackoff(retry.backoff);
+
     if (typeof connUrl === "string") {
-      this.conn = await connect(connUrl);
-      this.conn.on("error", err => {
-        logger.error(err);
-      });
+      await this.consume(await connect(connUrl), logger, parallel, connUrl);
     } else {
-      this.conn = connUrl;
+      await this.consume(connUrl, logger, parallel);
+    }
+  }
+
+  /**
+   * Tracks the health status of connection to RabbitMQ. Returns false while
+   * the connection is lost
+   */
+  isRunning() {
+    return this.connected;
+  }
+
+  /**
+   * Shutdown all workers
+   */
+  async stop() {
+    this.stopping = true;
+    if (!this.connected) {
+      return;
     }
 
-    // a confirm channel so a requeue can be acked only after the broker confirms the copy
-    this.channel = await this.conn.createConfirmChannel();
-    this.connected = true;
+    await this.channel.close();
+    await this.conn.close();
+    return;
+  }
 
+  private async consume(conn: Connection, logger: Logger, parallel: number, url?: string) {
+    conn.on("error", err => {
+      this.connected = false;
+      logger.error(err);
+    });
+
+    // a confirm channel so a requeue can be acked only after the broker confirms the copy
+    const channel = await conn.createConfirmChannel();
+    // RabbitMQ can close a channel and keep the connection (e.g. an ack with a stale
+    // delivery tag). Treat it like a lost connection: drop the connection so the
+    // reconnect below rebuilds the channel and its consumers.
+    channel.on("error", err => logger.error(err));
+    channel.on("close", () => {
+      this.connected = false;
+      if (url && !this.stopping) {
+        conn.close().catch(() => undefined);
+      }
+    });
     // mandatory publishes the broker can't route to a queue come back as returns; record
     // them so a copy that is confirmed but discarded is still treated as a failure
-    this.channel.on("return", msg => {
+    channel.on("return", msg => {
       const id = msg.properties.headers?.[publishIdHeader];
       if (id) {
         this.returns.add(id);
       }
     });
-
-    this.conn.on("error", err => {
-      this.connected = false;
-      logger.error(err);
-    });
-
-    this.conn.on("close", () => {
-      this.connected = false;
-    });
-
-    await this.channel.prefetch(parallel);
-
-    const maxAttempts = retry.max_attempts ?? defaultMaxAttempts;
-    const backoff = parseBackoff(retry.backoff);
+    await channel.prefetch(parallel);
 
     for (const [job, handler] of this.commands.entries()) {
       const queue = job.split(".").join("_").toUpperCase();
@@ -133,46 +162,83 @@ export class Workers {
         );
       }
       const wrapped = wrapHandler(queue, logger, handler);
-      await this.channel.assertQueue(queue, { durable: true });
-      await this.assertRetryQueues(queue, backoff);
+      await channel.assertQueue(queue, { durable: true });
+      await this.assertRetryQueues(channel, queue);
 
-      this.channel.consume(queue, async msg => {
+      await channel.consume(queue, async msg => {
         if (msg === null) {
           return;
         }
 
         const attempt = (msg.properties.headers?.[attemptHeader] ?? 0) + 1;
         try {
-          await wrapped(msg, { attempt, max_attempts: maxAttempts });
-          this.channel.ack(msg);
+          await wrapped(msg, { attempt, max_attempts: this.maxAttempts });
+          channel.ack(msg);
         } catch (err) {
           if (!(err instanceof RetryError)) {
             // normal errors drop the job
-            this.channel.ack(msg);
+            channel.ack(msg);
             return;
           }
 
           try {
             // copy to a retry/dead queue and ack the original only once the broker
             // confirms the copy, so a failed publish can never silently lose the job
-            await this.requeue(queue, msg, attempt, maxAttempts, backoff, logger);
-            this.channel.ack(msg);
+            await this.requeue(channel, queue, msg, attempt, logger);
+            channel.ack(msg);
           } catch (pubErr) {
             logger.error(pubErr, { queue, attempt, message: "could not requeue job, redelivering" });
-            this.channel.nack(msg, false, true);
+            channel.nack(msg, false, true);
           }
         }
       });
     }
+
+    this.conn = conn;
+    this.channel = channel;
+    this.connected = true;
+
+    conn.on("close", () => {
+      this.connected = false;
+      if (url && !this.stopping) {
+        this.reconnect(url, logger, parallel);
+      }
+    });
+  }
+
+  private reconnect(url: string, logger: Logger, parallel: number) {
+    setTimeout(async () => {
+      if (this.stopping) {
+        return;
+      }
+
+      let conn: Connection | undefined;
+      try {
+        conn = await connect(url);
+        await this.consume(conn, logger, parallel, url);
+        // stop() ran while we were connecting
+        if (this.stopping) {
+          this.connected = false;
+          await conn.close();
+          return;
+        }
+
+        logger.log("reconnected the workers to rabbitmq");
+      } catch (err) {
+        logger.error(err);
+        conn?.close().catch(() => undefined);
+        this.reconnect(url, logger, parallel);
+      }
+    }, reconnectDelay);
   }
 
   /**
    * Create the delay queues that send jobs back to `queue` once they expire, and
    * the dead queue for jobs that run out of attempts.
    */
-  private async assertRetryQueues(queue: string, backoff: number[]) {
-    for (const delay of new Set(backoff)) {
-      await this.channel.assertQueue(retryQueue(queue, delay), {
+  private async assertRetryQueues(channel: ConfirmChannel, queue: string) {
+    for (const delay of new Set(this.backoff)) {
+      await channel.assertQueue(retryQueue(queue, delay), {
         durable: true,
         messageTtl: delay,
         deadLetterExchange: "",
@@ -180,43 +246,42 @@ export class Workers {
       });
     }
 
-    await this.channel.assertQueue(deadQueue(queue), { durable: true });
+    await channel.assertQueue(deadQueue(queue), { durable: true });
   }
 
-  private async requeue(
-    queue: string,
-    msg: ConsumeMessage,
-    attempt: number,
-    maxAttempts: number,
-    backoff: number[],
-    logger: Logger
-  ) {
+  private async requeue(channel: ConfirmChannel, queue: string, msg: ConsumeMessage, attempt: number, logger: Logger) {
     let target: string;
     // a non-positive max_attempts means "unlimited", so never give up on the job
-    if (maxAttempts > 0 && attempt >= maxAttempts) {
+    if (this.maxAttempts > 0 && attempt >= this.maxAttempts) {
       target = deadQueue(queue);
       logger.error(new Error("retries exhausted, moving job to dead queue"), { queue, attempt });
-    } else if (backoff.length === 0) {
+    } else if (this.backoff.length === 0) {
       target = queue;
     } else {
-      target = retryQueue(queue, backoff[Math.min(attempt, backoff.length) - 1]);
+      target = retryQueue(queue, this.backoff[Math.min(attempt, this.backoff.length) - 1]);
     }
 
     const headers = { ...msg.properties.headers, [attemptHeader]: attempt };
-    await this.publish(target, msg.content, headers);
+    await this.publish(channel, target, msg.content, headers);
   }
 
   /**
-   * Publish to `target` and wait for the broker to confirm it, so the caller can safely ack
-   * the original only after the copy is durably accepted. Publishing is `mandatory`: if the
-   * target queue is gone the broker returns the message instead of silently dropping it, and
-   * a return for this publish is treated as a failure even though the confirm still fires.
+   * Publish to `target` on `channel` and wait for the broker to confirm it, so the caller
+   * can safely ack the original only after the copy is durably accepted. Publishing is
+   * `mandatory`: if the target queue is gone the broker returns the message instead of
+   * silently dropping it, and a return for this publish is treated as a failure even though
+   * the confirm still fires.
    */
-  private publish(target: string, content: Buffer, headers: Record<string, unknown>): Promise<void> {
+  private publish(
+    channel: ConfirmChannel,
+    target: string,
+    content: Buffer,
+    headers: Record<string, unknown>
+  ): Promise<void> {
     const id = `${++this.publishSeq}`;
     const withId = { ...headers, [publishIdHeader]: id };
     return new Promise((resolve, reject) => {
-      this.channel.sendToQueue(target, content, { headers: withId, persistent: true, mandatory: true }, err => {
+      channel.sendToQueue(target, content, { headers: withId, persistent: true, mandatory: true }, err => {
         if (err) {
           this.returns.delete(id);
           reject(err);
@@ -228,27 +293,14 @@ export class Workers {
       });
     });
   }
+}
 
-  /**
-   * Tracks the health status of connection to RabbitMQ. Returns false once
-   * one connection is lost
-   */
-  isRunning() {
-    return this.connected;
-  }
+function retryQueue(queue: string, delay: number) {
+  return `${queue}_RETRY_${delay}`;
+}
 
-  /**
-   * Shutdown all workers
-   */
-  async stop() {
-    if (!this.connected) {
-      return;
-    }
-
-    await this.channel.close();
-    await this.conn.close();
-    return;
-  }
+function deadQueue(queue: string) {
+  return `${queue}_DEAD`;
 }
 
 /**
@@ -265,14 +317,6 @@ function parseBackoff(input?: string[]): number[] {
 
     return delay;
   });
-}
-
-function retryQueue(queue: string, delay: number) {
-  return `${queue}_RETRY_${delay}`;
-}
-
-function deadQueue(queue: string) {
-  return `${queue}_DEAD`;
 }
 
 function wrapHandler(queue: string, logger: Logger, handler: Function) {
