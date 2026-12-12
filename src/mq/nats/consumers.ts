@@ -91,7 +91,7 @@ export class Consumers {
     const client = nats.jetstream();
     for (const stream of this.streams) {
       const info = await manager.streams.info(stream);
-      await ensureDeadStream(manager, stream, info.config.storage);
+      await ensureDeadStream(manager, stream, info.config.storage, info.config.num_replicas);
     }
 
     const ackWait = ms(cfg.timeout);
@@ -170,13 +170,15 @@ function deadStreamName(stream: string) {
  * stream, so no subscriber — not even a `>` or `*.*` wildcard — can pick one up and
  * reprocess it into an endless loop.
  */
-async function ensureDeadStream(manager: JetStreamManager, stream: string, storage: StorageType) {
+async function ensureDeadStream(manager: JetStreamManager, stream: string, storage: StorageType, numReplicas: number) {
   const name = deadStreamName(stream);
   try {
     await manager.streams.info(name);
   } catch (err) {
     if (err.code === "404") {
-      await manager.streams.add({ name, subjects: [`${name}.>`], storage });
+      // match the source stream's replica count so dead-lettering doesn't move replicated work
+      // into a less durable, single-replica stream
+      await manager.streams.add({ name, subjects: [`${name}.>`], storage, num_replicas: numReplicas });
       return;
     }
 

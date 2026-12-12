@@ -190,8 +190,14 @@ export class Workers {
             await this.requeue(channel, queue, msg, attempt, logger);
             settle(() => channel.ack(msg), logger, queue);
           } catch (pubErr) {
-            logger.error(pubErr, { queue, attempt, message: "could not requeue job, redelivering" });
-            settle(() => channel.nack(msg, false, true), logger, queue);
+            // the copy still can't be placed after recovery attempts. Leave the delivery unacked
+            // instead of nack(requeue): that would re-run the handler immediately with the same
+            // attempt, looping forever. RabbitMQ redelivers unacked messages when consumers rebuild.
+            logger.error(pubErr, {
+              queue,
+              attempt,
+              message: "could not requeue job after retries; left unacked for redelivery on reconnect"
+            });
           }
         }
       });
@@ -265,7 +271,23 @@ export class Workers {
     }
 
     const headers = { ...msg.properties.headers, [attemptHeader]: attempt };
-    await this.publish(channel, target, msg.content, headers);
+    for (let i = 0; ; i++) {
+      try {
+        await this.publish(channel, target, msg.content, headers);
+        return;
+      } catch (err) {
+        if (i >= 2) {
+          throw err;
+        }
+
+        // the target may have been deleted at runtime (the publish comes back as unroutable);
+        // re-create the queues and retry the copy after a short delay, rather than redelivering
+        // the original, which would re-run the handler with the same attempt in a tight loop
+        await this.assertRetryQueues(channel, queue);
+        await channel.assertQueue(queue, { durable: true });
+        await sleep(100 * (i + 1));
+      }
+    }
   }
 
   /**
@@ -309,6 +331,10 @@ function settle(op: () => void, logger: Logger, queue: string) {
   } catch (err) {
     logger.error(err, { queue, message: "could not settle delivery; it will be redelivered on reconnect" });
   }
+}
+
+function sleep(delay: number) {
+  return new Promise(resolve => setTimeout(resolve, delay));
 }
 
 function retryQueue(queue: string, delay: number) {
