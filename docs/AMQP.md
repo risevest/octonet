@@ -229,7 +229,7 @@ await workers.start(amqpURL, logger, 5, { max_attempts: 5, backoff: ["10s", "1m"
 - `max_attempts` (default `5`): how many times a job runs before it is given up on.
 - `backoff` (default `["10s", "1m", "5m", "15m"]`): the delay before each rerun. The last delay is reused once the list runs out.
 
-When a job throws `RetryError`, octonet copies it to `<QUEUE>_RETRY_<delay in ms>` and acks the original, so retrying jobs never hold a prefetch slot. The retry queue sends the job back to `<QUEUE>` once the delay passes. After the last attempt the job goes to `<QUEUE>_DEAD`, where it stays until someone inspects it. The attempt count travels in the `x-octonet-attempt` header.
+When a job throws `RetryError`, octonet copies it to `<QUEUE>_RETRY_<delay in ms>` on a confirm channel and acks the original only once the broker confirms the copy — so retrying jobs never hold a prefetch slot and a failed copy can't silently lose the job (if the copy is not confirmed, the original is redelivered instead). The retry queue sends the job back to `<QUEUE>` once the delay passes. After the last attempt the job goes to `<QUEUE>_DEAD`, where it stays until someone inspects it. A `max_attempts` of `0` or less means unlimited attempts. The attempt count travels in the `x-octonet-attempt` header.
 
 Handlers receive the delivery details as a second argument, so the last attempt can be handled explicitly:
 

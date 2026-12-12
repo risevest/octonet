@@ -6,7 +6,7 @@ Retries requested with `RetryError` are now bounded and backed off on both NATS 
 
 ### Behaviour changes
 
-- **NATS redeliveries are bounded.** A message is delivered at most `max_deliver` times (default `5`), then terminated with an error log. Before this, a `RetryError` message was redelivered every `timeout` forever. Durable consumers that already exist are updated to the new `max_deliver` and `ack_wait` on start.
+- **NATS redeliveries are bounded.** A message is delivered at most `max_deliver` times (default `5`), then republished to `<stream>.dead.<topic>` on the same stream (for inspection/replay) and terminated with an error log. Before this, a `RetryError` message was redelivered every `timeout` forever. Existing durables are left as they are — octonet never rewrites a running consumer's limits — so only newly-created durables are bounded on upgrade; existing consumers keep their current behaviour until their durable is updated or recreated. A `max_deliver`/`max_attempts` of `0` or less means unlimited.
 - **NATS retries are backed off.** A `RetryError` message is nak'd with the next `backoff` delay instead of waiting for `timeout`.
 - **NATS consumers keep pulling while messages retry.** Before this, a retrying message stopped the consumer from asking for its next batch.
 - **AMQP retries no longer hold a prefetch slot.** A `RetryError` job is moved to `<QUEUE>_RETRY_<ms>` and acked. It comes back to `<QUEUE>` after the delay, and goes to `<QUEUE>_DEAD` after `max_attempts` (default `5`). Before this, the job stayed unacked and blocked its queue.

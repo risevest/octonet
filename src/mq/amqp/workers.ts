@@ -1,4 +1,4 @@
-import { Channel, Connection, ConsumeMessage, connect } from "amqplib";
+import { ConfirmChannel, Connection, ConsumeMessage, connect } from "amqplib";
 import { Container } from "inversify";
 import ms from "ms";
 
@@ -52,7 +52,7 @@ export interface RetryConfig {
 export class Workers {
   private connected: boolean;
   private conn: Connection;
-  private channel: Channel;
+  private channel: ConfirmChannel;
   private commands = new Map<string, Function>();
 
   /**
@@ -94,7 +94,8 @@ export class Workers {
       this.conn = connUrl;
     }
 
-    this.channel = await this.conn.createChannel();
+    // a confirm channel so a requeue can be acked only after the broker confirms the copy
+    this.channel = await this.conn.createConfirmChannel();
     this.connected = true;
 
     this.conn.on("error", err => {
@@ -109,12 +110,12 @@ export class Workers {
     await this.channel.prefetch(parallel);
 
     const maxAttempts = retry.max_attempts ?? defaultMaxAttempts;
-    const backoff = (retry.backoff ?? defaultBackoff).map(t => ms(t));
+    const backoff = parseBackoff(retry.backoff);
 
     for (const [job, handler] of this.commands.entries()) {
       const queue = job.split(".").join("_").toUpperCase();
       const wrapped = wrapHandler(queue, logger, handler);
-      this.channel.assertQueue(queue, { durable: true });
+      await this.channel.assertQueue(queue, { durable: true });
       await this.assertRetryQueues(queue, backoff);
 
       this.channel.consume(queue, async msg => {
@@ -125,15 +126,24 @@ export class Workers {
         const attempt = (msg.properties.headers?.[attemptHeader] ?? 0) + 1;
         try {
           await wrapped(msg, { attempt, max_attempts: maxAttempts });
+          this.channel.ack(msg);
         } catch (err) {
-          if (err instanceof RetryError) {
-            this.requeue(queue, msg, attempt, maxAttempts, backoff, logger);
+          if (!(err instanceof RetryError)) {
+            // normal errors drop the job
+            this.channel.ack(msg);
+            return;
           }
-          // no-op for normal errors
-        }
 
-        // retries are copied to another queue, so the original never holds a prefetch slot
-        this.channel.ack(msg);
+          try {
+            // copy to a retry/dead queue and ack the original only once the broker
+            // confirms the copy, so a failed publish can never silently lose the job
+            await this.requeue(queue, msg, attempt, maxAttempts, backoff, logger);
+            this.channel.ack(msg);
+          } catch (pubErr) {
+            logger.error(pubErr, { queue, attempt, message: "could not requeue job, redelivering" });
+            this.channel.nack(msg, false, true);
+          }
+        }
       });
     }
   }
@@ -155,7 +165,7 @@ export class Workers {
     await this.channel.assertQueue(deadQueue(queue), { durable: true });
   }
 
-  private requeue(
+  private async requeue(
     queue: string,
     msg: ConsumeMessage,
     attempt: number,
@@ -164,7 +174,8 @@ export class Workers {
     logger: Logger
   ) {
     let target: string;
-    if (attempt >= maxAttempts) {
+    // a non-positive max_attempts means "unlimited", so never give up on the job
+    if (maxAttempts > 0 && attempt >= maxAttempts) {
       target = deadQueue(queue);
       logger.error(new Error("retries exhausted, moving job to dead queue"), { queue, attempt });
     } else if (backoff.length === 0) {
@@ -174,7 +185,23 @@ export class Workers {
     }
 
     const headers = { ...msg.properties.headers, [attemptHeader]: attempt };
-    this.channel.sendToQueue(target, msg.content, { headers, persistent: true });
+    await this.publish(target, msg.content, headers);
+  }
+
+  /**
+   * Publish to `target` and wait for the broker to confirm it, so the caller can safely
+   * ack the original only after the copy is durably accepted.
+   */
+  private publish(target: string, content: Buffer, headers: Record<string, unknown>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.channel.sendToQueue(target, content, { headers, persistent: true }, err => {
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    });
   }
 
   /**
@@ -197,6 +224,22 @@ export class Workers {
     await this.conn.close();
     return;
   }
+}
+
+/**
+ * Parse `ms`-format backoff delays into milliseconds, falling back to the default when
+ * none are given and rejecting values that don't parse to a positive number.
+ */
+function parseBackoff(input?: string[]): number[] {
+  const source = input && input.length > 0 ? input : defaultBackoff;
+  return source.map(t => {
+    const delay = ms(t);
+    if (!Number.isFinite(delay) || delay <= 0) {
+      throw new Error(`invalid backoff delay: ${t}`);
+    }
+
+    return delay;
+  });
 }
 
 function retryQueue(queue: string, delay: number) {
