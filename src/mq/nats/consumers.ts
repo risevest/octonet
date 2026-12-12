@@ -6,9 +6,11 @@ import {
   JetStreamManager,
   JetStreamPullSubscription,
   JsMsg,
+  MsgHdrs,
   NatsConnection,
   StorageType,
-  consumerOpts
+  consumerOpts,
+  headers
 } from "nats";
 
 import { Logger } from "../../logging/logger";
@@ -190,7 +192,35 @@ async function ensureDeadStream(manager: JetStreamManager, stream: string, stora
  */
 function deadLetterFor(client: JetStreamClient, stream: string) {
   const deadStream = deadStreamName(stream);
-  return (event: JsMsg) => client.publish(`${deadStream}.${event.subject}`, event.data, { headers: event.headers });
+  return (event: JsMsg) =>
+    client.publish(`${deadStream}.${event.subject}`, event.data, { headers: forwardableHeaders(event.headers) });
+}
+
+/**
+ * Copy a message's application headers for the dead-letter publish, dropping every `Nats-*`
+ * header. Those are protocol control headers — publish preconditions like `Nats-Expected-Stream`
+ * and `Nats-Expected-Last-Sequence`, dedup ids, rollups — and replaying them onto the
+ * dead-letter publish would make the server reject it.
+ */
+function forwardableHeaders(src?: MsgHdrs): MsgHdrs | undefined {
+  if (!src) {
+    return undefined;
+  }
+
+  const copy = headers();
+  let any = false;
+  for (const [key, values] of src) {
+    if (/^nats-/i.test(key)) {
+      continue;
+    }
+
+    for (const value of values) {
+      copy.append(key, value);
+      any = true;
+    }
+  }
+
+  return any ? copy : undefined;
 }
 
 /**
@@ -241,20 +271,20 @@ async function runSub(
 }
 
 /**
- * Move an exhausted message to its dead-letter stream, then terminate it so the server
- * stops redelivering. The message is terminated only once the dead-letter publish is
- * confirmed; if that publish fails the message is nak'd instead of dropped, so it is never
- * lost with nothing in the dead-letter path.
+ * Move an exhausted message to its dead-letter stream, then terminate it so the server stops
+ * redelivering. The dead-letter publish is retried (the delivery budget is already spent, so a
+ * `nak` here would never trigger another delivery); the message is terminated only once that
+ * publish is confirmed. If every attempt fails it is left untouched in the source stream —
+ * still recoverable by resetting the consumer — rather than terminated and lost.
  */
 async function giveUp(event: JsMsg, deadLetter: (event: JsMsg) => Promise<unknown>, logger: Logger) {
   try {
-    await deadLetter(event);
+    await publishDeadLetter(event, deadLetter);
   } catch (err) {
     logger.error(err, {
       subject: event.subject,
-      message: "could not move exhausted message to its dead-letter stream, redelivering instead of dropping"
+      message: "could not move exhausted message to its dead-letter stream; left in the source stream for recovery"
     });
-    event.nak();
     return;
   }
 
@@ -263,6 +293,25 @@ async function giveUp(event: JsMsg, deadLetter: (event: JsMsg) => Promise<unknow
     attempt: event.info.redeliveryCount
   });
   event.term();
+}
+
+async function publishDeadLetter(event: JsMsg, deadLetter: (event: JsMsg) => Promise<unknown>, tries = 3) {
+  let lastErr: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      await deadLetter(event);
+      return;
+    } catch (err) {
+      lastErr = err;
+      await sleep(100 * (i + 1));
+    }
+  }
+
+  throw lastErr;
+}
+
+function sleep(delay: number) {
+  return new Promise(resolve => setTimeout(resolve, delay));
 }
 
 function retryDelay(backoff: number[], attempt: number) {

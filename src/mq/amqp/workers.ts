@@ -170,7 +170,10 @@ export class Workers {
           return;
         }
 
-        const attempt = (msg.properties.headers?.[attemptHeader] ?? 0) + 1;
+        // coerce the header to a non-negative integer: a stale string ("1") would concat to
+        // "11" and a negative value would pick a _RETRY_undefined queue
+        const previous = Number(msg.properties.headers?.[attemptHeader]);
+        const attempt = (Number.isInteger(previous) && previous >= 0 ? previous : 0) + 1;
         try {
           await wrapped(msg, { attempt, max_attempts: this.maxAttempts });
           channel.ack(msg);
