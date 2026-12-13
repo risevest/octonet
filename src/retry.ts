@@ -1,4 +1,5 @@
 import ms from "ms";
+import { v5 } from "uuid";
 
 import { Logger } from "./logging/logger";
 
@@ -110,6 +111,43 @@ function delayMs(field: string, value: string): number {
     throw new Error(`${field} must be a delay of 0 or more like "10s", got ${JSON.stringify(value)}`);
   }
   return parsed;
+}
+
+/**
+ * The namespace every effect id is derived in. NEVER CHANGE IT: ids already sent to other
+ * services, or stored by them, were derived in it, and a new one makes a retry look like new work.
+ */
+export const EFFECT_NAMESPACE = "ef8bd8c3-14e5-4bc3-a30b-368657ec02ee";
+
+/**
+ * Derive the id of one effect (a payment, a record) of the unit of work a job is running.
+ * The id is the same on every attempt, replica and process, and differs across jobs, keys and
+ * effects, so a receiver that deduplicates on it sees a retry as the work it already has.
+ *
+ * The parts are joined with ":" and the format can never change, so the inputs are checked
+ * to keep two different effects from sharing an id.
+ * @param info the info the job's handler was given
+ * @param effect names the effect within the unit of work, such as "request". It cannot contain ":"
+ * @throws when `info.key` is not a non-blank string, since ids from different items would
+ * collide, when `effect` is not a non-empty string, or when `effect` or `info.job_name`
+ * contains ":"
+ */
+export function effectID(info: JobInfo | undefined, effect: string): string {
+  if (typeof info?.key !== "string" || info.key.trim() === "") {
+    throw new Error(
+      "effectID needs info.key as a non-blank string. Set `key` on the job so every attempt of an item has one"
+    );
+  }
+  if (typeof effect !== "string" || effect === "") {
+    throw new Error('effectID needs an effect name, a non-empty string such as "request"');
+  }
+  if (effect.includes(":") || info.job_name.includes(":")) {
+    throw new Error(
+      `effectID effect and info.job_name cannot contain ":", got ${JSON.stringify([info.job_name, effect])}`
+    );
+  }
+
+  return v5(`${info.job_name}:${info.key}:${effect}`, EFFECT_NAMESPACE);
 }
 
 /**
