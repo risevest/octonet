@@ -6,6 +6,8 @@ import Redis from "ioredis";
 import { faker } from "@faker-js/faker";
 import sinon from "sinon";
 import { RedisQueue } from "../../src/jobs/queue";
+import { RetryError } from "../../src/retry";
+import { sleep } from "../helpers";
 import chaiAsPromised from "chai-as-promised";
 
 const redisURL = "redis://localhost:6379";
@@ -56,10 +58,12 @@ describe("RedisQueue#fill", () => {
     const jobs1 = Array.from({ length: 10 }).map((_x, i) => i + 1);
     const jobs2 = Array.from({ length: 10 }).map((_x, i) => i + 11);
 
-    await queue.fill(async function* () {
-      yield jobs1;
-      yield jobs2;
-    }());
+    await queue.fill(
+      (async function* () {
+        yield jobs1;
+        yield jobs2;
+      })()
+    );
 
     const entries = await redis.lrange(queueName, 0, -1);
     expect(entries).to.have.length(20);
@@ -146,7 +150,7 @@ describe("RedisQueue#work", () => {
 
     expect(results).to.have.length(9);
     expect(results.includes(5)).to.be.false;
-    expect(counts).to.deep.eq({ success: jobs.length - 1, failed: 1 });
+    expect(counts).to.deep.eq({ success: jobs.length - 1, failed: 1, retried: 0 });
 
     const key = `${queueName}:dead-letter`;
     expect(redis.hlen(key)).to.eventually.eq(1);
@@ -173,7 +177,7 @@ describe("RedisQueue#work with parallelism", () => {
     );
 
     expect(inFlight).to.eq(0);
-    expect(counts).to.deep.eq({ success: jobs.length, failed: 0 });
+    expect(counts).to.deep.eq({ success: jobs.length, failed: 0, retried: 0 });
   });
 });
 
@@ -190,15 +194,17 @@ describe("RedisQueue#work when redis fails", () => {
       pops++;
       return pops > done ? Promise.reject(new Error(faker.lorem.word())) : lpop(key);
     }) as any);
-    const counts = { success: 0, failed: 0 };
+    const counts = { success: 0, failed: 0, retried: 0 };
 
-    const error = await queue.work(async () => {}, undefined, 1, counts).then(
-      () => null,
-      err => err
-    );
+    const error = await queue
+      .work(async () => {}, undefined, 1, counts)
+      .then(
+        () => null,
+        err => err
+      );
 
     expect(error).to.be.instanceOf(Error);
-    expect(counts).to.deep.eq({ success: done, failed: 0 });
+    expect(counts).to.deep.eq({ success: done, failed: 0, retried: 0 });
   });
 });
 
@@ -213,7 +219,7 @@ describe("RedisQueue#work with an item callback", () => {
       async n => (failing.has(n) ? Promise.reject(new Error(faker.lorem.word())) : undefined),
       undefined,
       1,
-      { success: 0, failed: 0 },
+      { success: 0, failed: 0, retried: 0 },
       outcome => outcomes.push(outcome)
     );
 
@@ -235,15 +241,17 @@ describe("RedisQueue#work when acknowledging an item fails", () => {
       calls++;
       return calls > acked ? Promise.reject(failure) : hdel(...args);
     }) as any);
-    const counts = { success: 0, failed: 0 };
+    const counts = { success: 0, failed: 0, retried: 0 };
 
-    const error = await queue.work(async () => {}, undefined, 1, counts).then(
-      () => null,
-      err => err
-    );
+    const error = await queue
+      .work(async () => {}, undefined, 1, counts)
+      .then(
+        () => null,
+        err => err
+      );
 
     expect(error).to.eq(failure);
-    expect(counts).to.deep.eq({ success: acked + 1, failed: 0 });
+    expect(counts).to.deep.eq({ success: acked + 1, failed: 0, retried: 0 });
   });
 });
 
@@ -271,3 +279,295 @@ describe("RedisQueue#requeue", () => {
     });
   });
 });
+
+describe("RedisQueue retrying from Redis", () => {
+  const deadLetter = `${queueName}:dead-letter`;
+  const retrySet = `${queueName}:retry`;
+  let retryQueue: RedisQueue<number>;
+
+  beforeAll(() => {
+    retryQueue = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["10s", "1m"] } });
+  });
+
+  it("should hand a RetryError item to the retry set, due after the first delay, and count it retried", async () => {
+    await retryQueue.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    const before = Date.now();
+    await retryQueue.work(
+      async () => {
+        throw new RetryError();
+      },
+      undefined,
+      1,
+      counts
+    );
+    const after = Date.now();
+
+    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 1 });
+    expect(await redis.hlen(deadLetter)).to.eq(0);
+
+    const [[member, score]] = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES"));
+    const entry = JSON.parse(member);
+    // the item is kept as the raw JSON it was queued as, so it can go back to dead-letter unchanged
+    expect(entry).to.deep.include({ attempt: 2, item: "7" });
+    expect(entry.id).to.be.a("string").with.length.greaterThan(0);
+    expect(Number(score)).to.be.within(before + 10_000, after + 10_000);
+  });
+
+  it("should leave an item that throws a plain error in dead-letter and count it failed", async () => {
+    await retryQueue.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    await retryQueue.work(
+      async () => {
+        throw new Error("not a request to retry");
+      },
+      undefined,
+      1,
+      counts
+    );
+
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+  });
+
+  it("should leave an item that runs out of attempts in dead-letter as the JSON it was queued as", async () => {
+    // the spacing and key order would change if anything decoded and encoded the item again
+    const original = '{"b": 1,  "a":[1,2], "when":"2026-12-01T00:00:00.000Z"}';
+    await redis.rpush(queueName, original);
+    const exhausting = new RedisQueue<unknown>(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+
+    const attempts: number[] = [];
+    const counts = { success: 0, failed: 0, retried: 0 };
+    const handler = async (_item: unknown, attempt: number) => {
+      attempts.push(attempt);
+      throw new RetryError();
+    };
+
+    await exhausting.work(handler, undefined, 1, counts);
+    await sleep(20);
+    await exhausting.workDue(handler, undefined, counts);
+    await sleep(20);
+    await exhausting.workDue(handler, undefined, counts);
+
+    expect(attempts).to.deep.eq([1, 2, 3]);
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 2 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+
+    // the hash layout is unchanged: a random 32 character field to the raw item
+    const entries = await redis.hgetall(deadLetter);
+    expect(Object.keys(entries)).to.have.length(1);
+    expect(Object.keys(entries)[0]).to.match(/^[0-9a-f]{32}$/);
+    expect(Object.values(entries)).to.deep.eq([original]);
+
+    // so requeue() still puts it back on the list as it was
+    expect(await exhausting.requeue()).to.be.true;
+    expect(await redis.lrange(queueName, 0, -1)).to.deep.eq([original]);
+  });
+
+  describe("workDue", () => {
+    const policy = (delay: string) => ({ retry: { max_attempts: 3, backoff: [delay] } });
+
+    // work() fails every item with a RetryError, which hands it to the retry set due after `delay`
+    async function scheduleRetries(items: number[], delay: string, on: Redis = redis) {
+      const scheduler = new RedisQueue<number>(queueName, on, policy(delay));
+      await scheduler.fill(items);
+      await scheduler.work(async () => {
+        throw new RetryError();
+      });
+    }
+
+    it("should take only the items that are due, with their next attempt", async () => {
+      await scheduleRetries([1], "1ms");
+      await scheduleRetries([2], "1h");
+      await sleep(20);
+
+      const seen: [number, number][] = [];
+      const counts = await retryQueue.workDue(async (item, attempt) => {
+        seen.push([item, attempt]);
+      });
+
+      expect(seen).to.deep.eq([[1, 2]]);
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      // the item that is not due waits, and the one that ran is done
+      expect(await redis.zcard(retrySet)).to.eq(1);
+      expect(await redis.hlen(deadLetter)).to.eq(0);
+    });
+
+    it("should do nothing when no item is due", async () => {
+      await scheduleRetries([1], "1h");
+
+      const counts = await retryQueue.workDue(async () => {
+        throw new Error("nothing was due");
+      });
+
+      expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+      expect(await redis.zcard(retrySet)).to.eq(1);
+    });
+
+    it("should never give one due item to two concurrent callers", async () => {
+      const other = new Redis(redisURL);
+      try {
+        const items = Array.from({ length: 40 }).map((_x, i) => i + 1);
+        await scheduleRetries(items, "1ms");
+        await sleep(20);
+
+        const seen: number[] = [];
+        const record = async (item: number) => {
+          // give the other caller a chance to take the same item
+          await sleep(1);
+          seen.push(item);
+        };
+        const otherQueue = new RedisQueue<number>(queueName, other, policy("1ms"));
+        const [a, b] = await Promise.all([retryQueue.workDue(record), otherQueue.workDue(record)]);
+
+        expect(seen.slice().sort((x, y) => x - y)).to.deep.eq(items);
+        expect(a.success + b.success).to.eq(items.length);
+        expect(await redis.zcard(retrySet)).to.eq(0);
+        expect(await redis.hlen(deadLetter)).to.eq(0);
+      } finally {
+        await other.quit();
+      }
+    });
+  });
+});
+
+describe("RedisQueue retry failure paths", () => {
+  const deadLetter = `${queueName}:dead-letter`;
+  const retrySet = `${queueName}:retry`;
+  let retrying: RedisQueue<number>;
+
+  beforeAll(() => {
+    retrying = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+  });
+
+  afterEach(() => sinon.restore());
+
+  const retryLater = async () => {
+    throw new RetryError();
+  };
+
+  // fail only the calls that run the script containing `part`, so the rest of the queue still works
+  function failScript(part: string, failure: Error) {
+    const run = redis.eval.bind(redis) as any;
+    sinon
+      .stub(redis, "eval")
+      .callsFake(((script: string, ...args: any[]) =>
+        script.includes(part) ? Promise.reject(failure) : run(script, ...args)) as any);
+  }
+
+  it("should leave the item in dead-letter and reject when handing it to the retry set fails", async () => {
+    await retrying.fill([7]);
+    const failure = new Error("redis went away");
+    failScript("HEXISTS", failure);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    const error = await retrying.work(retryLater, undefined, 1, counts).then(
+      () => null,
+      err => err
+    );
+
+    expect(error).to.eq(failure);
+    // the item stays in dead-letter, so it is a failure and not a retry, and the caller keeps
+    // that count although the run rejects
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+    expect(await redis.zcard(retrySet)).to.eq(0);
+  });
+
+  it("should leave the item in the retry set when popping it fails", async () => {
+    await retrying.fill([7]);
+    await retrying.work(retryLater);
+    await sleep(20);
+    const failure = new Error("redis went away");
+    failScript("ZRANGEBYSCORE", failure);
+
+    const error = await retrying
+      .workDue(async () => {})
+      .then(
+        () => null,
+        err => err
+      );
+
+    expect(error).to.eq(failure);
+    expect(await redis.zcard(retrySet)).to.eq(1);
+    expect(await redis.hlen(deadLetter)).to.eq(0);
+
+    // it is not lost: the next poll works it
+    sinon.restore();
+    const seen: number[] = [];
+    await retrying.workDue(async item => {
+      seen.push(item);
+    });
+    expect(seen).to.deep.eq([7]);
+  });
+
+  // the scripts write the new copy before deleting the old one, so a script that fails halfway
+  // cannot lose the item. Redis does not roll a script back, so the order is what protects it
+  it("should keep the item in dead-letter when the handoff script cannot write the retry set", async () => {
+    await retrying.fill([7]);
+    await redis.set(retrySet, "not a sorted set");
+
+    const error = await retrying.work(retryLater).then(
+      () => null,
+      err => err
+    );
+
+    expect(error)
+      .to.be.an("error")
+      .with.property("message")
+      .that.matches(/WRONGTYPE/);
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+  });
+
+  it("should keep the item in the retry set when the pop script cannot write dead-letter", async () => {
+    await retrying.fill([7]);
+    await retrying.work(retryLater);
+    await sleep(20);
+    await redis.set(deadLetter, "not a hash");
+
+    const error = await retrying
+      .workDue(async () => {})
+      .then(
+        () => null,
+        err => err
+      );
+
+    expect(error)
+      .to.be.an("error")
+      .with.property("message")
+      .that.matches(/WRONGTYPE/);
+    expect(await redis.zcard(retrySet)).to.eq(1);
+  });
+
+  it("should not schedule an item that was taken out of dead-letter before the handoff", async () => {
+    await retrying.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    await retrying.work(
+      async () => {
+        // as requeue() or a recovery job does while the item is still running
+        await redis.del(deadLetter);
+        throw new RetryError();
+      },
+      undefined,
+      1,
+      counts
+    );
+
+    // whoever took the item owns it now, so it is neither retried nor failed here
+    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+    expect(await redis.exists(deadLetter)).to.eq(0);
+  });
+});
+
+function chunk(withScores: string[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (let i = 0; i < withScores.length; i += 2) {
+    pairs.push([withScores[i], withScores[i + 1]]);
+  }
+  return pairs;
+}
