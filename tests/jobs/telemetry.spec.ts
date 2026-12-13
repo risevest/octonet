@@ -29,6 +29,7 @@ function randomJob(query = false): Job<number> {
     schedule: `${minute} ${hour} * * *`,
     retries: 0,
     timeout: "10ms",
+    retry: { max_attempts: 1, backoff: [] },
     maxComputeTime: `${faker.datatype.number({ min: 1, max: 120 })}m`,
     job: async () => {},
     query: query ? async () => [] : undefined

@@ -30,6 +30,13 @@ export class RedisQueue<T> {
   }
 
   /**
+   * how many times an item is attempted before it is given up on, counting the first
+   */
+  get maxAttempts() {
+    return this.retries + 1;
+  }
+
+  /**
    * Fill job queue with work items. It avoids filling the queue if
    * there's still work left.
    * @param ts list of items to add to the queue
@@ -92,7 +99,7 @@ export class RedisQueue<T> {
    * @returns how many items this worker processed and how many failed
    */
   async work(
-    f: (t: T) => Promise<void>,
+    f: (t: T, attempt: number) => Promise<void>,
     logger?: Logger,
     parallelism = 1,
     counts: ItemCounts = { success: 0, failed: 0 },
@@ -104,7 +111,7 @@ export class RedisQueue<T> {
         if (logger) {
           handler = wrapHandler(this.name, logger, f);
         } else {
-          handler = (job: string) => f(JSON.parse(job));
+          handler = (job: string, attempt: number) => f(JSON.parse(job), attempt);
         }
 
         const work = Array.from({ length: parallelism }).map(async () => {
@@ -119,7 +126,7 @@ export class RedisQueue<T> {
             await this.redis.hset(this.deadLetterHash, bkpKey, data);
 
             try {
-              await retryOnRequest(this.retries, this.timeout, _n => handler(data));
+              await retryOnRequest(this.retries, this.timeout, n => handler(data, n));
             } catch (err) {
               counts.failed++;
               onItem?.("failed");
@@ -150,11 +157,11 @@ export class RedisQueue<T> {
 function wrapHandler(queue: string, logger: Logger, handler: Function) {
   const childLogger = logger.child({ job_queue: queue });
 
-  return async function (msg: string) {
+  return async function (msg: string, attempt: number) {
     const data = JSON.parse(msg, dateReviver);
     childLogger.log({ data });
     try {
-      await handler(data);
+      await handler(data, attempt);
     } catch (err) {
       childLogger.error(err, { data });
       throw err;

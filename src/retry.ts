@@ -3,6 +3,116 @@ import ms from "ms";
 import { Logger } from "./logging/logger";
 
 /**
+ * Configuration for retrying work whose handler throws `RetryError`
+ */
+export interface RetryConfig {
+  /**
+   * maximum number of times the work is run, counting the first attempt, before
+   * it is given up on. Defaults to 5
+   */
+  max_attempts?: number;
+  /**
+   * delays in `ms` format before each rerun. The last delay is reused once the
+   * list runs out and an empty list reruns at once. Defaults to ["10s", "1m", "5m", "15m"]
+   */
+  backoff?: string[];
+}
+
+/**
+ * Details of the current delivery, passed to handlers as their last argument
+ */
+export interface DeliveryInfo {
+  /**
+   * which attempt this is, starting from 1
+   */
+  attempt: number;
+  /**
+   * the last attempt before the work is given up on. 1 when retries are off
+   */
+  max_attempts: number;
+}
+
+/**
+ * Details of the current attempt of a job's run or item
+ */
+export interface JobInfo extends DeliveryInfo {
+  /**
+   * the job's registered name
+   */
+  job_name: string;
+  /**
+   * for an item, the job's `key(item)`, which is undefined when the job sets no `key`.
+   * For a run, the ISO timestamp of its tick
+   */
+  key?: string;
+  /**
+   * runs only: when the schedule fired, to the second. The same on every retry of the run
+   */
+  scheduled_at?: Date;
+}
+
+export const DEFAULT_RETRY: Required<RetryConfig> = {
+  max_attempts: 5,
+  backoff: ["10s", "1m", "5m", "15m"]
+};
+
+/**
+ * Work out the retry policy of a job, throwing when the configuration is invalid so a bad
+ * policy stops the service at boot. `retry` wins when set, with missing fields taking
+ * the defaults. Otherwise the legacy `retries` and `timeout` map across, doubling the delay
+ * on each retry as `retryOnRequest` does, so a job that sets neither runs once.
+ * @param config the job's configuration as written by the user
+ */
+export function resolveRetry(config: {
+  retry?: RetryConfig;
+  retries?: number;
+  timeout?: string;
+}): Required<RetryConfig> {
+  const { retry, retries, timeout } = config;
+
+  if (retries !== undefined && (!Number.isInteger(retries) || retries < 0)) {
+    throw new Error(`retries must be an integer of 0 or more, got ${retries}`);
+  }
+  const firstDelay = timeout === undefined ? undefined : delayMs("timeout", timeout);
+
+  if (retry) {
+    const max_attempts = retry.max_attempts ?? DEFAULT_RETRY.max_attempts;
+    const backoff = retry.backoff ?? DEFAULT_RETRY.backoff;
+
+    if (!Number.isInteger(max_attempts) || max_attempts < 1) {
+      throw new Error(`retry.max_attempts must be an integer of 1 or more, got ${max_attempts}`);
+    }
+    if (!Array.isArray(backoff)) {
+      throw new Error(`retry.backoff must be a list of delays like ["10s"], got ${JSON.stringify(backoff)}`);
+    }
+    backoff.forEach(d => delayMs("retry.backoff", d));
+
+    // copy, so no job can change the defaults or another job's list
+    return { max_attempts, backoff: [...backoff] };
+  }
+
+  const count = retries ?? 0;
+  const backoff = retryTimeouts(count, firstDelay ?? ms(DEFAULT_TIMEOUT)).map(t => `${t}ms`);
+  return { max_attempts: count + 1, backoff };
+}
+
+const DEFAULT_TIMEOUT = "10s";
+
+function delayMs(field: string, value: string): number {
+  let parsed: unknown;
+  try {
+    parsed = ms(value);
+  } catch {
+    parsed = undefined;
+  }
+
+  if (typeof parsed !== "number" || !Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`${field} must be a delay of 0 or more like "10s", got ${JSON.stringify(value)}`);
+  }
+  return parsed;
+}
+
+/**
  * Custom error instance to allow handlers request a retry
  */
 export class RetryError extends Error {
@@ -65,11 +175,11 @@ export async function retryOnRequest<T = any>(
  * @param logger octonet logger
  * @param fn function to be wrapped.
  */
-export function wrapHandler<T = any>(logger: Logger, fn: (t: T) => Promise<void>) {
-  return async function (data: T) {
+export function wrapHandler<T = any, I = any>(logger: Logger, fn: (t: T, info?: I) => Promise<void>) {
+  return async function (data: T, info?: I) {
     logger.log({ data });
     try {
-      await fn(data);
+      await fn(data, info);
     } catch (error) {
       logger.error(error, { data });
       throw error;
