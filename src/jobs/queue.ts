@@ -1,4 +1,4 @@
-import { RetryConfig, RetryError, resolveRetry, retryDelay, retryOnRequest } from "../retry";
+import { RetryConfig, RetryError, delayMs, resolveRetry, retryDelay, retryOnRequest } from "../retry";
 
 import { ItemCounts } from "./telemetry";
 import { Logger } from "../logging/logger";
@@ -10,6 +10,38 @@ import { injectable } from "inversify";
 function backupKey() {
   return crypto.randomBytes(16).toString("hex").slice(0, 32);
 }
+
+/**
+ * A lease is held by one attempt, so every attempt takes its own token
+ */
+function leaseToken() {
+  return crypto.randomBytes(16).toString("hex");
+}
+
+/**
+ * How long a lease is held when the options do not say, matching a job's default `maxComputeTime`
+ */
+const DEFAULT_LEASE = "1h";
+
+function leaseDuration(lease: string): number {
+  const duration = delayMs("lease", lease);
+  if (duration <= 0) {
+    throw new Error(`lease must be a duration above 0 like "1h", got ${JSON.stringify(lease)}`);
+  }
+
+  return Math.round(duration);
+}
+
+/**
+ * Release a lease only if this attempt still holds it, so it never removes the lease of another
+ * attempt that took it after this one expired.
+ * KEYS: the lease. ARGV: the token of the attempt releasing it.
+ */
+const RELEASE_LEASE = `
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0`;
 
 /**
  * Move a failed item from dead-letter to the retry set. It does nothing unless the dead-letter
@@ -70,6 +102,8 @@ export class RedisQueue<T> {
   private retries: number;
   private timeout: string;
   private policy?: Required<RetryConfig>;
+  private keyOf?: (item: T) => string;
+  private leaseTtl?: number;
 
   /**
    * Creates a redis queue to work jobs in serial order. Failed work is retried in-process
@@ -102,6 +136,13 @@ export class RedisQueue<T> {
     } else {
       this.policy = resolveRetry({ retry: retriesOrOptions.retry });
       this.retries = this.policy.max_attempts - 1;
+
+      const { key, lease } = retriesOrOptions;
+      const ttl = lease === undefined ? undefined : leaseDuration(lease);
+      if (key) {
+        this.keyOf = key;
+        this.leaseTtl = ttl ?? leaseDuration(DEFAULT_LEASE);
+      }
     }
   }
 
@@ -249,12 +290,64 @@ export class RedisQueue<T> {
   }
 
   /**
+   * Work one attempt of an item that is backed up in dead-letter. When the queue has a `key`,
+   * the attempt holds the lease on the item's key for as long as it runs, so no other copy of
+   * the same unit of work runs at the same time. A copy that finds the lease held is deferred:
+   * it goes to the retry set on the attempt it was on, due after the first delay, and nothing is
+   * counted, so waiting for a lease never uses an attempt.
+   */
+  private async processItem(
+    handler: Function,
+    data: string,
+    field: string,
+    attempt: number,
+    counts: ItemCounts,
+    onItem?: (outcome: keyof ItemCounts) => void
+  ) {
+    const lease = this.leaseFor(data);
+    if (lease && !(await this.takeLease(lease))) {
+      await this.scheduleRetry(field, data, attempt, retryDelay(this.policy.backoff, 1));
+      return;
+    }
+
+    try {
+      await this.runAttempt(handler, data, field, attempt, counts, onItem);
+    } finally {
+      await this.releaseLease(lease);
+    }
+  }
+
+  private leaseFor(data: string) {
+    if (!this.keyOf) {
+      return undefined;
+    }
+
+    // the key function sees the item as the handler does, with its dates revived
+    const key = `${this.name}:key:${this.keyOf(JSON.parse(data, dateReviver))}`;
+    return { key, token: leaseToken() };
+  }
+
+  /**
+   * @returns false when another copy of the item holds the lease
+   */
+  private async takeLease(lease: { key: string; token: string }) {
+    const taken = await this.redis.set(lease.key, lease.token, "PX", this.leaseTtl, "NX");
+    return taken === "OK";
+  }
+
+  private async releaseLease(lease?: { key: string; token: string }) {
+    if (lease) {
+      await this.redis.eval(RELEASE_LEASE, 1, lease.key, lease.token);
+    }
+  }
+
+  /**
    * Run the handler on an item that is backed up in dead-letter and apply the outcome: success
    * removes the backup, a `RetryError` with attempts left hands the item to the retry set, and
    * anything else leaves it in dead-letter as a failure. A failed handoff rejects, leaving the
    * item in dead-letter.
    */
-  private async processItem(
+  private async runAttempt(
     handler: Function,
     data: string,
     field: string,
@@ -272,7 +365,7 @@ export class RedisQueue<T> {
       if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
         let scheduled: boolean;
         try {
-          scheduled = await this.scheduleRetry(field, data, attempt);
+          scheduled = await this.scheduleRetry(field, data, attempt + 1, retryDelay(this.policy.backoff, attempt));
         } catch (handoffError) {
           // the item is still in dead-letter, which is where a failure stays. Count it before the
           // rejection takes the run down, so the caller's totals include it
@@ -301,13 +394,14 @@ export class RedisQueue<T> {
   }
 
   /**
-   * Move an item from dead-letter to the retry set, due after the delay for the attempt that failed.
-   * The item is kept as the raw JSON it was queued as, so it returns to dead-letter unchanged.
+   * Move an item from dead-letter to the retry set, due after `delay`, to be worked on attempt
+   * `nextAttempt`. The item is kept as the raw JSON it was queued as, so it returns to dead-letter
+   * unchanged.
    * @returns false when the item was no longer in dead-letter, so nothing was scheduled
    */
-  private async scheduleRetry(field: string, data: string, attempt: number): Promise<boolean> {
-    const due = Date.now() + retryDelay(this.policy.backoff, attempt);
-    const member = JSON.stringify({ id: field, attempt: attempt + 1, item: data });
+  private async scheduleRetry(field: string, data: string, nextAttempt: number, delay: number): Promise<boolean> {
+    const due = Date.now() + delay;
+    const member = JSON.stringify({ id: field, attempt: nextAttempt, item: data });
 
     const moved = await this.redis.eval(SCHEDULE_ITEM_RETRY, 2, this.deadLetterHash, this.retrySet, field, due, member);
     return moved === 1;

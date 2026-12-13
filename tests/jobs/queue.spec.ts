@@ -564,6 +564,236 @@ describe("RedisQueue retry failure paths", () => {
   });
 });
 
+describe("RedisQueue per-key lease", () => {
+  const leaseKey = (n: number) => `${queueName}:key:item-${n}`;
+  let leasing: RedisQueue<number>;
+
+  beforeAll(() => {
+    leasing = new RedisQueue(queueName, redis, {
+      retry: { max_attempts: 3, backoff: ["1ms"] },
+      key: n => `item-${n}`,
+      lease: "30s"
+    });
+  });
+
+  it("should hold the lease on the item's key while the handler runs and release it afterwards", async () => {
+    await leasing.fill([7]);
+    let token: string | null = null;
+    let ttl = 0;
+
+    await leasing.work(async () => {
+      token = await redis.get(leaseKey(7));
+      ttl = await redis.pttl(leaseKey(7));
+    });
+
+    expect(token).to.be.a("string").with.length.greaterThan(0);
+    // the TTL is the lease, counting down from when it was taken
+    expect(ttl).to.be.within(25_000, 30_000);
+    expect(await redis.exists(leaseKey(7))).to.eq(0);
+  });
+
+  it("should release the lease whether the handler succeeds, fails or asks for a retry", async () => {
+    const outcomes: [number, () => Promise<void>][] = [
+      [1, async () => {}],
+      [2, async () => Promise.reject(new Error("failed"))],
+      [3, async () => Promise.reject(new RetryError())]
+    ];
+
+    for (const [n, handler] of outcomes) {
+      await leasing.fill([n]);
+      await leasing.work(handler);
+
+      expect(await redis.exists(leaseKey(n))).to.eq(0);
+    }
+  });
+
+  it("should take a new token on every attempt", async () => {
+    await leasing.fill([7]);
+    const tokens: (string | null)[] = [];
+    const handler = async () => {
+      tokens.push(await redis.get(leaseKey(7)));
+      if (tokens.length < 3) {
+        throw new RetryError();
+      }
+    };
+
+    await leasing.work(handler);
+    await sleep(20);
+    await leasing.workDue(handler);
+    await sleep(20);
+    await leasing.workDue(handler);
+
+    expect(tokens).to.have.length(3);
+    expect(new Set(tokens).size).to.eq(3);
+    tokens.forEach(token => expect(token).to.be.a("string").with.length.greaterThan(0));
+  });
+
+  describe("when another copy holds the lease", () => {
+    const deadLetter = `${queueName}:dead-letter`;
+    const retrySet = `${queueName}:retry`;
+    const policy = (max_attempts: number, backoff: string[]) => ({
+      retry: { max_attempts, backoff },
+      key: (n: number) => `item-${n}`,
+      lease: "30s"
+    });
+    const noCounts = () => ({ success: 0, failed: 0, retried: 0 });
+
+    async function until(check: () => Promise<boolean>, timeout = 3000) {
+      const end = Date.now() + timeout;
+      while (!(await check())) {
+        if (Date.now() > end) {
+          throw new Error("timed out waiting");
+        }
+        await sleep(10);
+      }
+    }
+
+    it("should defer the second copy of a key while the first runs, and run it after the lease is released", async () => {
+      const queue1s = new RedisQueue<number>(queueName, redis, policy(3, ["1s"]));
+      await queue1s.fill([7, 7]);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => (release = resolve));
+      const calls: number[] = [];
+      const counts = noCounts();
+
+      const before = Date.now();
+      // two workers take the two copies at once, and the first holds its handler open
+      const working = queue1s.work(
+        async item => {
+          calls.push(item);
+          await gate;
+        },
+        undefined,
+        2,
+        counts
+      );
+      await until(async () => (await redis.zcard(retrySet)) === 1);
+      const after = Date.now();
+
+      expect(calls).to.deep.eq([7]);
+      expect(counts).to.deep.eq(noCounts());
+      const [[member, score]] = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES"));
+      // deferred on the attempt it was on, due after the first delay
+      expect(JSON.parse(member)).to.deep.include({ attempt: 1, item: "7" });
+      expect(Number(score)).to.be.within(before + 1000, after + 1000);
+      // the running copy still holds its lease, and only its backup is in dead-letter
+      expect(await redis.exists(leaseKey(7))).to.eq(1);
+      expect(await redis.hlen(deadLetter)).to.eq(1);
+
+      release();
+      await working;
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      expect(await redis.exists(leaseKey(7))).to.eq(0);
+
+      await sleep(1100);
+      const seen: [number, number][] = [];
+      await queue1s.workDue(
+        async (item, attempt) => {
+          seen.push([item, attempt]);
+        },
+        undefined,
+        counts
+      );
+
+      expect(seen).to.deep.eq([[7, 1]]);
+      expect(counts).to.deep.eq({ success: 2, failed: 0, retried: 0 });
+    });
+
+    it("should not use an attempt to defer, even when the item has none left to retry", async () => {
+      const once = new RedisQueue<number>(queueName, redis, policy(1, []));
+      // as if another replica were running a copy of the item
+      await redis.set(leaseKey(7), "another-copy", "PX", 30_000);
+      await once.fill([7]);
+      const counts = noCounts();
+
+      await once.work(
+        async () => {
+          throw new Error("must not run while another copy holds the lease");
+        },
+        undefined,
+        1,
+        counts
+      );
+
+      expect(counts).to.deep.eq(noCounts());
+      const [[member]] = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES"));
+      expect(JSON.parse(member)).to.deep.include({ attempt: 1, item: "7" });
+      // the other copy's lease is left alone
+      expect(await redis.get(leaseKey(7))).to.eq("another-copy");
+
+      await redis.del(leaseKey(7));
+      const seen: [number, number][] = [];
+      await once.workDue(
+        async (item, attempt) => {
+          seen.push([item, attempt]);
+        },
+        undefined,
+        counts
+      );
+
+      expect(seen).to.deep.eq([[7, 1]]);
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+    });
+  });
+
+  describe("when the lease expires while the handler runs", () => {
+    const shortLease = () =>
+      new RedisQueue<number>(queueName, redis, {
+        retry: { max_attempts: 3, backoff: ["1ms"] },
+        key: n => `item-${n}`,
+        lease: "100ms"
+      });
+
+    it("should not remove the lease another attempt took after this one expired", async () => {
+      const queue100ms = shortLease();
+      await queue100ms.fill([7]);
+      let tookOver: string | null = null;
+      const counts = { success: 0, failed: 0, retried: 0 };
+
+      await queue100ms.work(
+        async () => {
+          // outlast our own lease, then another replica takes the key over
+          await sleep(250);
+          tookOver = await redis.set(leaseKey(7), "other-copy", "PX", 30_000, "NX");
+        },
+        undefined,
+        1,
+        counts
+      );
+
+      expect(tookOver).to.eq("OK");
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      // releasing ours must leave theirs alone
+      expect(await redis.get(leaseKey(7))).to.eq("other-copy");
+      expect(await redis.pttl(leaseKey(7))).to.be.greaterThan(0);
+    });
+
+    it("should release without error when its own lease has already expired", async () => {
+      const queue100ms = shortLease();
+      await queue100ms.fill([7]);
+      const counts = { success: 0, failed: 0, retried: 0 };
+
+      await queue100ms.work(
+        async () => {
+          await sleep(250);
+        },
+        undefined,
+        1,
+        counts
+      );
+
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      expect(await redis.exists(leaseKey(7))).to.eq(0);
+    });
+  });
+
+  it("should refuse a lease that is not a positive duration", () => {
+    ["soon", "0s", "-1m"].forEach(lease => {
+      expect(() => new RedisQueue(queueName, redis, { retry: {}, key: String, lease })).to.throw(/lease/);
+    });
+  });
+});
+
 function chunk(withScores: string[]): [string, string][] {
   const pairs: [string, string][] = [];
   for (let i = 0; i < withScores.length; i += 2) {

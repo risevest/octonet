@@ -98,7 +98,11 @@ export function resolveRetry(config: {
 
 const DEFAULT_TIMEOUT = "10s";
 
-function delayMs(field: string, value: string): number {
+/**
+ * Parse a delay in `ms` format into milliseconds, throwing when it is not a duration of 0 or more
+ * @param field names what is being parsed, for the error
+ */
+export function delayMs(field: string, value: string): number {
   let parsed: unknown;
   try {
     parsed = ms(value);
