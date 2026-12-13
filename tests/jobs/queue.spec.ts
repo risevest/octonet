@@ -470,8 +470,9 @@ describe("RedisQueue retry failure paths", () => {
     );
 
     expect(error).to.eq(failure);
-    // a handoff that did not happen is not counted
-    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+    // the item stays in dead-letter, so it is a failure and not a retry, and the caller keeps
+    // that count although the run rejects
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
     expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
     expect(await redis.zcard(retrySet)).to.eq(0);
   });

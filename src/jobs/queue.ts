@@ -52,11 +52,13 @@ export interface QueueOptions<T> {
    */
   retry: RetryConfig;
   /**
-   * names an item's unit of work. For the per-key lease
+   * names an item's unit of work, so copies of the same work can be told apart. Used by the
+   * per-key lease, which is not in place yet
    */
   key?: (item: T) => string;
   /**
-   * how long the lease on a unit of work is held. The job's `maxComputeTime`
+   * how long the lease on a unit of work is held. Meant to be the job's `maxComputeTime`. Not
+   * used until the per-key lease is in place
    */
   lease?: string;
 }
@@ -218,7 +220,7 @@ export class RedisQueue<T> {
    * @param f function works on each item
    * @param logger optional logger for tracking jobs
    * @param counts updated as each item finishes, so callers keep the counts if a Redis call fails midway
-   * @returns how many items this call processed, and the outcome of each
+   * @returns the counts object, updated with the outcome of each item this call worked
    */
   async workDue(
     f: (t: T, attempt: number) => Promise<void>,
@@ -268,7 +270,20 @@ export class RedisQueue<T> {
       }
     } catch (err) {
       if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
-        if (await this.scheduleRetry(field, data, attempt)) {
+        let scheduled: boolean;
+        try {
+          scheduled = await this.scheduleRetry(field, data, attempt);
+        } catch (handoffError) {
+          // the item is still in dead-letter, which is where a failure stays. Count it before the
+          // rejection takes the run down, so the caller's totals include it
+          counts.failed++;
+          onItem?.("failed");
+          throw handoffError;
+        }
+
+        // an item taken out of dead-letter meanwhile, by requeue() or a recovery job, belongs to
+        // whoever took it, so it is neither scheduled nor counted here
+        if (scheduled) {
           counts.retried++;
           onItem?.("retried");
         }
