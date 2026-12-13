@@ -449,15 +449,6 @@ describe("RedisQueue retry failure paths", () => {
     throw new RetryError();
   };
 
-  // fail only the calls that run the script containing `part`, so the rest of the queue still works
-  function failScript(part: string, failure: Error) {
-    const run = redis.eval.bind(redis) as any;
-    sinon
-      .stub(redis, "eval")
-      .callsFake(((script: string, ...args: any[]) =>
-        script.includes(part) ? Promise.reject(failure) : run(script, ...args)) as any);
-  }
-
   it("should leave the item in dead-letter and reject when handing it to the retry set fails", async () => {
     await retrying.fill([7]);
     const failure = new Error("redis went away");
@@ -787,12 +778,153 @@ describe("RedisQueue per-key lease", () => {
     });
   });
 
+  describe("when the lease fails", () => {
+    const deadLetter = `${queueName}:dead-letter`;
+    const retrySet = `${queueName}:retry`;
+    const noCounts = () => ({ success: 0, failed: 0, retried: 0 });
+    const rejection = (queue: RedisQueue<number>, handler: (n: number) => Promise<void>, counts = noCounts()) =>
+      queue.work(handler, undefined, 1, counts).then(
+        () => null,
+        err => err
+      );
+
+    afterEach(() => sinon.restore());
+
+    it("should leave the item in dead-letter, count it failed and reject when taking the lease fails", async () => {
+      await leasing.fill([7]);
+      const failure = new Error("redis went away");
+      sinon.stub(redis, "set").callsFake((() => Promise.reject(failure)) as any);
+      const handler = sinon.fake.resolves(undefined);
+      const counts = noCounts();
+
+      const error = await rejection(leasing, handler, counts);
+
+      expect(error).to.eq(failure);
+      expect(handler.called).to.be.false;
+      expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+      expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+    });
+
+    it("should leave the item in dead-letter, count it failed and reject when deferring it fails", async () => {
+      await redis.set(leaseKey(7), "another-copy", "PX", 30_000);
+      await leasing.fill([7]);
+      const failure = new Error("redis went away");
+      failScript("HEXISTS", failure);
+      const handler = sinon.fake.resolves(undefined);
+      const counts = noCounts();
+
+      const error = await rejection(leasing, handler, counts);
+
+      expect(error).to.eq(failure);
+      expect(handler.called).to.be.false;
+      expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+      expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+      expect(await redis.zcard(retrySet)).to.eq(0);
+      expect(await redis.get(leaseKey(7))).to.eq("another-copy");
+    });
+
+    it("should report the handler's outcome when releasing the lease fails", async () => {
+      await leasing.fill([7]);
+      failScript('redis.call("GET"', new Error("redis went away"));
+      const counts = noCounts();
+
+      const error = await rejection(leasing, async () => {}, counts);
+
+      // the handler succeeded, so the item is done. The lease frees itself when its TTL ends
+      expect(error).to.be.null;
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      expect(await redis.hlen(deadLetter)).to.eq(0);
+      expect(await redis.pttl(leaseKey(7))).to.be.greaterThan(0);
+    });
+
+    it("should count an item failed, without running it, when its key cannot be worked out", async () => {
+      const unkeyable = new RedisQueue<number>(queueName, redis, {
+        retry: { max_attempts: 3, backoff: ["1ms"] },
+        key: () => {
+          throw new Error("cannot name this item");
+        },
+        lease: "30s"
+      });
+      await unkeyable.fill([7]);
+      const handler = sinon.fake.resolves(undefined);
+      const counts = noCounts();
+
+      const error = await rejection(unkeyable, handler, counts);
+
+      // a bad item is a failure of that item, like a handler that throws, and not of the run
+      expect(error).to.be.null;
+      expect(handler.called).to.be.false;
+      expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+      expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+      expect(await redis.keys(`${queueName}:key:*`)).to.deep.eq([]);
+    });
+  });
+
+  describe("when the queue has no key", () => {
+    const retrySet = `${queueName}:retry`;
+
+    // two copies of the same item, worked at once, with the first held open until both have started
+    async function workTwoCopies(queue: RedisQueue<number>) {
+      await queue.fill([7, 7]);
+      const calls: number[] = [];
+      const leases: string[][] = [];
+      let bothStarted!: () => void;
+      const gate = new Promise<void>(resolve => (bothStarted = resolve));
+
+      await queue.work(
+        async item => {
+          calls.push(item);
+          leases.push(await redis.keys(`${queueName}:key:*`));
+          if (calls.length === 2) {
+            bothStarted();
+          }
+          await gate;
+        },
+        undefined,
+        2
+      );
+      return { calls, leases };
+    }
+
+    it("should take no lease and defer nothing when the retry form is given no key", async () => {
+      const keyless = new RedisQueue<number>(queueName, redis, {
+        retry: { max_attempts: 3, backoff: ["1ms"] },
+        lease: "30s"
+      });
+
+      const { calls, leases } = await workTwoCopies(keyless);
+
+      expect(calls).to.deep.eq([7, 7]);
+      expect(leases).to.deep.eq([[], []]);
+      expect(await redis.zcard(retrySet)).to.eq(0);
+    });
+
+    it("should take no lease and defer nothing in the in-process form", async () => {
+      const inProcess = new RedisQueue<number>(queueName, redis, 2);
+
+      const { calls, leases } = await workTwoCopies(inProcess);
+
+      expect(calls).to.deep.eq([7, 7]);
+      expect(leases).to.deep.eq([[], []]);
+      expect(await redis.zcard(retrySet)).to.eq(0);
+    });
+  });
+
   it("should refuse a lease that is not a positive duration", () => {
     ["soon", "0s", "-1m"].forEach(lease => {
       expect(() => new RedisQueue(queueName, redis, { retry: {}, key: String, lease })).to.throw(/lease/);
     });
   });
 });
+
+// fail only the calls that run the script containing `part`, so the rest of the queue still works
+function failScript(part: string, failure: Error) {
+  const run = redis.eval.bind(redis) as any;
+  sinon
+    .stub(redis, "eval")
+    .callsFake(((script: string, ...args: any[]) =>
+      script.includes(part) ? Promise.reject(failure) : run(script, ...args)) as any);
+}
 
 function chunk(withScores: string[]): [string, string][] {
   const pairs: [string, string][] = [];
