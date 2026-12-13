@@ -19,6 +19,14 @@ function leaseToken() {
 }
 
 /**
+ * The lease on one unit of work, held by one attempt
+ */
+interface Lease {
+  key: string;
+  token: string;
+}
+
+/**
  * How long a lease is held when the options do not say, matching a job's default `maxComputeTime`
  */
 const DEFAULT_LEASE = "1h";
@@ -304,9 +312,19 @@ export class RedisQueue<T> {
     counts: ItemCounts,
     onItem?: (outcome: keyof ItemCounts) => void
   ) {
-    const lease = this.leaseFor(data);
-    if (lease && !(await this.takeLease(lease))) {
-      await this.scheduleRetry(field, data, attempt, retryDelay(this.policy.backoff, 1));
+    let lease: Lease | undefined;
+    try {
+      lease = this.leaseFor(data);
+    } catch {
+      counts.failed++;
+      onItem?.("failed");
+      return;
+    }
+
+    if (lease && !(await this.countFailureOnReject(counts, onItem, () => this.takeLease(lease)))) {
+      await this.countFailureOnReject(counts, onItem, () =>
+        this.scheduleRetry(field, data, attempt, retryDelay(this.policy.backoff, 1))
+      );
       return;
     }
 
@@ -314,6 +332,25 @@ export class RedisQueue<T> {
       await this.runAttempt(handler, data, field, attempt, counts, onItem);
     } finally {
       await this.releaseLease(lease);
+    }
+  }
+
+  /**
+   * Run a Redis step that decides what happens to an item still in dead-letter. When it rejects,
+   * the item stays there, which is where a failure stays, so count it before the rejection takes
+   * the run down and the caller's totals include it.
+   */
+  private async countFailureOnReject<R>(
+    counts: ItemCounts,
+    onItem: ((outcome: keyof ItemCounts) => void) | undefined,
+    step: () => Promise<R>
+  ): Promise<R> {
+    try {
+      return await step();
+    } catch (err) {
+      counts.failed++;
+      onItem?.("failed");
+      throw err;
     }
   }
 
@@ -330,14 +367,21 @@ export class RedisQueue<T> {
   /**
    * @returns false when another copy of the item holds the lease
    */
-  private async takeLease(lease: { key: string; token: string }) {
+  private async takeLease(lease: Lease) {
     const taken = await this.redis.set(lease.key, lease.token, "PX", this.leaseTtl, "NX");
     return taken === "OK";
   }
 
-  private async releaseLease(lease?: { key: string; token: string }) {
-    if (lease) {
+  private async releaseLease(lease?: Lease) {
+    if (!lease) {
+      return;
+    }
+
+    try {
       await this.redis.eval(RELEASE_LEASE, 1, lease.key, lease.token);
+    } catch {
+      // the handler's outcome is what matters, and a lease frees itself when its TTL ends, so a
+      // failed release only holds other copies off, as a dead worker's lease would
     }
   }
 
@@ -363,16 +407,9 @@ export class RedisQueue<T> {
       }
     } catch (err) {
       if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
-        let scheduled: boolean;
-        try {
-          scheduled = await this.scheduleRetry(field, data, attempt + 1, retryDelay(this.policy.backoff, attempt));
-        } catch (handoffError) {
-          // the item is still in dead-letter, which is where a failure stays. Count it before the
-          // rejection takes the run down, so the caller's totals include it
-          counts.failed++;
-          onItem?.("failed");
-          throw handoffError;
-        }
+        const scheduled = await this.countFailureOnReject(counts, onItem, () =>
+          this.scheduleRetry(field, data, attempt + 1, retryDelay(this.policy.backoff, attempt))
+        );
 
         // an item taken out of dead-letter meanwhile, by requeue() or a recovery job, belongs to
         // whoever took it, so it is neither scheduled nor counted here
