@@ -27,17 +27,28 @@ interface Lease {
 }
 
 /**
+ * The least time a copy deferred for a held lease waits before it is due again. Without a floor,
+ * a queue with no backoff would make the copy due at once, and a loop that works due items would
+ * pop it, find the lease held and defer it again without end until the lease is released.
+ */
+const DEFER_FLOOR = 1000;
+
+/**
  * How long a lease is held when the options do not say, matching a job's default `maxComputeTime`
  */
 const DEFAULT_LEASE = "1h";
 
 function leaseDuration(lease: string): number {
-  const duration = delayMs("lease", lease);
-  if (duration <= 0) {
-    throw new Error(`lease must be a duration above 0 like "1h", got ${JSON.stringify(lease)}`);
+  // PX takes whole milliseconds, from 1 up to what a number holds exactly, so check after rounding.
+  // A lease Redis refuses would fail every item at its first attempt
+  const duration = Math.round(delayMs("lease", lease));
+  if (!Number.isSafeInteger(duration) || duration < 1) {
+    throw new Error(
+      `lease must be a duration of 1ms or more that Redis accepts, like "1h", got ${JSON.stringify(lease)}`
+    );
   }
 
-  return Math.round(duration);
+  return duration;
 }
 
 /**
@@ -92,13 +103,14 @@ export interface QueueOptions<T> {
    */
   retry: RetryConfig;
   /**
-   * names an item's unit of work, so copies of the same work can be told apart. Used by the
-   * per-key lease, which is not in place yet
+   * names an item's unit of work. With it, an attempt holds a lease on `<name>:key:<key>` while it
+   * runs, and another copy of the same key is deferred until the lease is released. It must return
+   * a non-empty string, or the item is counted failed. Without it no lease is taken
    */
   key?: (item: T) => string;
   /**
-   * how long the lease on a unit of work is held. Meant to be the job's `maxComputeTime`. Not
-   * used until the per-key lease is in place
+   * how long a lease is held if its attempt never releases it, for example when its worker dies.
+   * Meant to be the job's `maxComputeTime`, and defaults to 1h. Only used with `key`
    */
   lease?: string;
 }
@@ -301,8 +313,8 @@ export class RedisQueue<T> {
    * Work one attempt of an item that is backed up in dead-letter. When the queue has a `key`,
    * the attempt holds the lease on the item's key for as long as it runs, so no other copy of
    * the same unit of work runs at the same time. A copy that finds the lease held is deferred:
-   * it goes to the retry set on the attempt it was on, due after the first delay, and nothing is
-   * counted, so waiting for a lease never uses an attempt.
+   * it goes to the retry set on the attempt it was on, due after the first delay (and never
+   * sooner than a second), and nothing is counted, so waiting for a lease never uses an attempt.
    */
   private async processItem(
     handler: Function,
@@ -323,7 +335,7 @@ export class RedisQueue<T> {
 
     if (lease && !(await this.countFailureOnReject(counts, onItem, () => this.takeLease(lease)))) {
       await this.countFailureOnReject(counts, onItem, () =>
-        this.scheduleRetry(field, data, attempt, retryDelay(this.policy.backoff, 1))
+        this.scheduleRetry(field, data, attempt, Math.max(retryDelay(this.policy.backoff, 1), DEFER_FLOOR))
       );
       return;
     }
@@ -360,8 +372,13 @@ export class RedisQueue<T> {
     }
 
     // the key function sees the item as the handler does, with its dates revived
-    const key = `${this.name}:key:${this.keyOf(JSON.parse(data, dateReviver))}`;
-    return { key, token: leaseToken() };
+    const name = this.keyOf(JSON.parse(data, dateReviver));
+    if (typeof name !== "string" || name === "") {
+      // anything else would give unrelated items one shared lease, like `<name>:key:undefined`
+      throw new Error(`the key of an item must be a non-empty string, got ${JSON.stringify(name)}`);
+    }
+
+    return { key: `${this.name}:key:${name}`, token: leaseToken() };
   }
 
   /**
