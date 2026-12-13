@@ -113,6 +113,20 @@ function delayMs(field: string, value: string): number {
 }
 
 /**
+ * How long to wait before the next attempt, in milliseconds. The last delay is reused once
+ * the list runs out, and an empty list retries at once.
+ * @param backoff delays in `ms` format, validated by `resolveRetry`
+ * @param attempt the attempt that just failed, starting from 1
+ */
+export function retryDelay(backoff: string[], attempt: number): number {
+  if (backoff.length === 0) {
+    return 0;
+  }
+
+  return ms(backoff[Math.min(attempt, backoff.length) - 1]);
+}
+
+/**
  * Custom error instance to allow handlers request a retry
  */
 export class RetryError extends Error {

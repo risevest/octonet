@@ -6,6 +6,7 @@ import Redis from "ioredis";
 import { faker } from "@faker-js/faker";
 import sinon from "sinon";
 import { RedisQueue } from "../../src/jobs/queue";
+import { RetryError } from "../../src/retry";
 import chaiAsPromised from "chai-as-promised";
 
 const redisURL = "redis://localhost:6379";
@@ -56,10 +57,12 @@ describe("RedisQueue#fill", () => {
     const jobs1 = Array.from({ length: 10 }).map((_x, i) => i + 1);
     const jobs2 = Array.from({ length: 10 }).map((_x, i) => i + 11);
 
-    await queue.fill(async function* () {
-      yield jobs1;
-      yield jobs2;
-    }());
+    await queue.fill(
+      (async function* () {
+        yield jobs1;
+        yield jobs2;
+      })()
+    );
 
     const entries = await redis.lrange(queueName, 0, -1);
     expect(entries).to.have.length(20);
@@ -146,7 +149,7 @@ describe("RedisQueue#work", () => {
 
     expect(results).to.have.length(9);
     expect(results.includes(5)).to.be.false;
-    expect(counts).to.deep.eq({ success: jobs.length - 1, failed: 1 });
+    expect(counts).to.deep.eq({ success: jobs.length - 1, failed: 1, retried: 0 });
 
     const key = `${queueName}:dead-letter`;
     expect(redis.hlen(key)).to.eventually.eq(1);
@@ -173,7 +176,7 @@ describe("RedisQueue#work with parallelism", () => {
     );
 
     expect(inFlight).to.eq(0);
-    expect(counts).to.deep.eq({ success: jobs.length, failed: 0 });
+    expect(counts).to.deep.eq({ success: jobs.length, failed: 0, retried: 0 });
   });
 });
 
@@ -190,15 +193,17 @@ describe("RedisQueue#work when redis fails", () => {
       pops++;
       return pops > done ? Promise.reject(new Error(faker.lorem.word())) : lpop(key);
     }) as any);
-    const counts = { success: 0, failed: 0 };
+    const counts = { success: 0, failed: 0, retried: 0 };
 
-    const error = await queue.work(async () => {}, undefined, 1, counts).then(
-      () => null,
-      err => err
-    );
+    const error = await queue
+      .work(async () => {}, undefined, 1, counts)
+      .then(
+        () => null,
+        err => err
+      );
 
     expect(error).to.be.instanceOf(Error);
-    expect(counts).to.deep.eq({ success: done, failed: 0 });
+    expect(counts).to.deep.eq({ success: done, failed: 0, retried: 0 });
   });
 });
 
@@ -213,7 +218,7 @@ describe("RedisQueue#work with an item callback", () => {
       async n => (failing.has(n) ? Promise.reject(new Error(faker.lorem.word())) : undefined),
       undefined,
       1,
-      { success: 0, failed: 0 },
+      { success: 0, failed: 0, retried: 0 },
       outcome => outcomes.push(outcome)
     );
 
@@ -235,15 +240,17 @@ describe("RedisQueue#work when acknowledging an item fails", () => {
       calls++;
       return calls > acked ? Promise.reject(failure) : hdel(...args);
     }) as any);
-    const counts = { success: 0, failed: 0 };
+    const counts = { success: 0, failed: 0, retried: 0 };
 
-    const error = await queue.work(async () => {}, undefined, 1, counts).then(
-      () => null,
-      err => err
-    );
+    const error = await queue
+      .work(async () => {}, undefined, 1, counts)
+      .then(
+        () => null,
+        err => err
+      );
 
     expect(error).to.eq(failure);
-    expect(counts).to.deep.eq({ success: acked + 1, failed: 0 });
+    expect(counts).to.deep.eq({ success: acked + 1, failed: 0, retried: 0 });
   });
 });
 
@@ -271,3 +278,47 @@ describe("RedisQueue#requeue", () => {
     });
   });
 });
+
+describe("RedisQueue retrying from Redis", () => {
+  const deadLetter = `${queueName}:dead-letter`;
+  const retrySet = `${queueName}:retry`;
+  let retryQueue: RedisQueue<number>;
+
+  beforeAll(() => {
+    retryQueue = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["10s", "1m"] } });
+  });
+
+  it("should hand a RetryError item to the retry set, due after the first delay, and count it retried", async () => {
+    await retryQueue.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    const before = Date.now();
+    await retryQueue.work(
+      async () => {
+        throw new RetryError();
+      },
+      undefined,
+      1,
+      counts
+    );
+    const after = Date.now();
+
+    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 1 });
+    expect(await redis.hlen(deadLetter)).to.eq(0);
+
+    const [[member, score]] = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES"));
+    const entry = JSON.parse(member);
+    // the item is kept as the raw JSON it was queued as, so it can go back to dead-letter unchanged
+    expect(entry).to.deep.include({ attempt: 2, item: "7" });
+    expect(entry.id).to.be.a("string").with.length.greaterThan(0);
+    expect(Number(score)).to.be.within(before + 10_000, after + 10_000);
+  });
+});
+
+function chunk(withScores: string[]): [string, string][] {
+  const pairs: [string, string][] = [];
+  for (let i = 0; i < withScores.length; i += 2) {
+    pairs.push([withScores[i], withScores[i + 1]]);
+  }
+  return pairs;
+}
