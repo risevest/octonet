@@ -10,7 +10,7 @@ export { JobRunner } from "./jobs/runner";
 export * from "./logging/logger";
 export * from "./logging/serializers";
 export * from "./mq";
-export { ExitError, JobInfo, RetryError, retryOnError, retryOnRequest } from "./retry";
+export { ExitError, JobInfo, RetryError, effectID, retryOnError, retryOnRequest } from "./retry";
 export * from "./tokens/redis.store";
 export * from "./tokens/store";
 export * from "./tracing";
