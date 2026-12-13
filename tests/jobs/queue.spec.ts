@@ -333,6 +333,40 @@ describe("RedisQueue retrying from Redis", () => {
     expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
   });
 
+  it("should leave an item that runs out of attempts in dead-letter as the JSON it was queued as", async () => {
+    // the spacing and key order would change if anything decoded and encoded the item again
+    const original = '{"b": 1,  "a":[1,2], "when":"2026-12-01T00:00:00.000Z"}';
+    await redis.rpush(queueName, original);
+    const exhausting = new RedisQueue<unknown>(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+
+    const attempts: number[] = [];
+    const counts = { success: 0, failed: 0, retried: 0 };
+    const handler = async (_item: unknown, attempt: number) => {
+      attempts.push(attempt);
+      throw new RetryError();
+    };
+
+    await exhausting.work(handler, undefined, 1, counts);
+    await sleep(20);
+    await exhausting.workDue(handler, undefined, counts);
+    await sleep(20);
+    await exhausting.workDue(handler, undefined, counts);
+
+    expect(attempts).to.deep.eq([1, 2, 3]);
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 2 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+
+    // the hash layout is unchanged: a random 32 character field to the raw item
+    const entries = await redis.hgetall(deadLetter);
+    expect(Object.keys(entries)).to.have.length(1);
+    expect(Object.keys(entries)[0]).to.match(/^[0-9a-f]{32}$/);
+    expect(Object.values(entries)).to.deep.eq([original]);
+
+    // so requeue() still puts it back on the list as it was
+    expect(await exhausting.requeue()).to.be.true;
+    expect(await redis.lrange(queueName, 0, -1)).to.deep.eq([original]);
+  });
+
   describe("workDue", () => {
     const policy = (delay: string) => ({ retry: { max_attempts: 3, backoff: [delay] } });
 
@@ -397,6 +431,135 @@ describe("RedisQueue retrying from Redis", () => {
         await other.quit();
       }
     });
+  });
+});
+
+describe("RedisQueue retry failure paths", () => {
+  const deadLetter = `${queueName}:dead-letter`;
+  const retrySet = `${queueName}:retry`;
+  let retrying: RedisQueue<number>;
+
+  beforeAll(() => {
+    retrying = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+  });
+
+  afterEach(() => sinon.restore());
+
+  const retryLater = async () => {
+    throw new RetryError();
+  };
+
+  // fail only the calls that run the script containing `part`, so the rest of the queue still works
+  function failScript(part: string, failure: Error) {
+    const run = redis.eval.bind(redis) as any;
+    sinon
+      .stub(redis, "eval")
+      .callsFake(((script: string, ...args: any[]) =>
+        script.includes(part) ? Promise.reject(failure) : run(script, ...args)) as any);
+  }
+
+  it("should leave the item in dead-letter and reject when handing it to the retry set fails", async () => {
+    await retrying.fill([7]);
+    const failure = new Error("redis went away");
+    failScript("HEXISTS", failure);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    const error = await retrying.work(retryLater, undefined, 1, counts).then(
+      () => null,
+      err => err
+    );
+
+    expect(error).to.eq(failure);
+    // a handoff that did not happen is not counted
+    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+    expect(await redis.zcard(retrySet)).to.eq(0);
+  });
+
+  it("should leave the item in the retry set when popping it fails", async () => {
+    await retrying.fill([7]);
+    await retrying.work(retryLater);
+    await sleep(20);
+    const failure = new Error("redis went away");
+    failScript("ZRANGEBYSCORE", failure);
+
+    const error = await retrying
+      .workDue(async () => {})
+      .then(
+        () => null,
+        err => err
+      );
+
+    expect(error).to.eq(failure);
+    expect(await redis.zcard(retrySet)).to.eq(1);
+    expect(await redis.hlen(deadLetter)).to.eq(0);
+
+    // it is not lost: the next poll works it
+    sinon.restore();
+    const seen: number[] = [];
+    await retrying.workDue(async item => {
+      seen.push(item);
+    });
+    expect(seen).to.deep.eq([7]);
+  });
+
+  // the scripts write the new copy before deleting the old one, so a script that fails halfway
+  // cannot lose the item. Redis does not roll a script back, so the order is what protects it
+  it("should keep the item in dead-letter when the handoff script cannot write the retry set", async () => {
+    await retrying.fill([7]);
+    await redis.set(retrySet, "not a sorted set");
+
+    const error = await retrying.work(retryLater).then(
+      () => null,
+      err => err
+    );
+
+    expect(error)
+      .to.be.an("error")
+      .with.property("message")
+      .that.matches(/WRONGTYPE/);
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+  });
+
+  it("should keep the item in the retry set when the pop script cannot write dead-letter", async () => {
+    await retrying.fill([7]);
+    await retrying.work(retryLater);
+    await sleep(20);
+    await redis.set(deadLetter, "not a hash");
+
+    const error = await retrying
+      .workDue(async () => {})
+      .then(
+        () => null,
+        err => err
+      );
+
+    expect(error)
+      .to.be.an("error")
+      .with.property("message")
+      .that.matches(/WRONGTYPE/);
+    expect(await redis.zcard(retrySet)).to.eq(1);
+  });
+
+  it("should not schedule an item that was taken out of dead-letter before the handoff", async () => {
+    await retrying.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    await retrying.work(
+      async () => {
+        // as requeue() or a recovery job does while the item is still running
+        await redis.del(deadLetter);
+        throw new RetryError();
+      },
+      undefined,
+      1,
+      counts
+    );
+
+    // whoever took the item owns it now, so it is neither retried nor failed here
+    expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+    expect(await redis.exists(deadLetter)).to.eq(0);
   });
 });
 

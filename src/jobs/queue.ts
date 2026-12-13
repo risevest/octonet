@@ -268,9 +268,10 @@ export class RedisQueue<T> {
       }
     } catch (err) {
       if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
-        await this.scheduleRetry(field, data, attempt);
-        counts.retried++;
-        onItem?.("retried");
+        if (await this.scheduleRetry(field, data, attempt)) {
+          counts.retried++;
+          onItem?.("retried");
+        }
         return;
       }
 
@@ -287,12 +288,14 @@ export class RedisQueue<T> {
   /**
    * Move an item from dead-letter to the retry set, due after the delay for the attempt that failed.
    * The item is kept as the raw JSON it was queued as, so it returns to dead-letter unchanged.
+   * @returns false when the item was no longer in dead-letter, so nothing was scheduled
    */
-  private async scheduleRetry(field: string, data: string, attempt: number) {
+  private async scheduleRetry(field: string, data: string, attempt: number): Promise<boolean> {
     const due = Date.now() + retryDelay(this.policy.backoff, attempt);
     const member = JSON.stringify({ id: field, attempt: attempt + 1, item: data });
 
-    await this.redis.eval(SCHEDULE_ITEM_RETRY, 2, this.deadLetterHash, this.retrySet, field, due, member);
+    const moved = await this.redis.eval(SCHEDULE_ITEM_RETRY, 2, this.deadLetterHash, this.retrySet, field, due, member);
+    return moved === 1;
   }
 }
 
