@@ -1,4 +1,4 @@
-import { RetryError, retryOnRequest } from "../retry";
+import { RetryConfig, RetryError, resolveRetry, retryDelay, retryOnRequest } from "../retry";
 
 import { ItemCounts } from "./telemetry";
 import { Logger } from "../logging/logger";
@@ -11,22 +11,79 @@ function backupKey() {
   return crypto.randomBytes(16).toString("hex").slice(0, 32);
 }
 
+/**
+ * Move a failed item from dead-letter to the retry set. It does nothing unless the dead-letter
+ * entry still exists, so an item taken out by `requeue()` or by a recovery is not brought back.
+ * It writes the new copy before deleting the old one, so a failure cannot lose the item.
+ * KEYS: dead-letter hash, retry set. ARGV: dead-letter field, due time in ms, member.
+ */
+const SCHEDULE_ITEM_RETRY = `
+if redis.call("HEXISTS", KEYS[1], ARGV[1]) == 0 then
+  return 0
+end
+redis.call("ZADD", KEYS[2], ARGV[2], ARGV[3])
+redis.call("HDEL", KEYS[1], ARGV[1])
+return 1`;
+
 const JOB_POLL_RETRIES = 1;
 const JOB_POLL_TIMEOUT = "3s";
+
+export interface QueueOptions<T> {
+  /**
+   * items that throw `RetryError` are worked again from Redis under this policy. Missing
+   * fields take the defaults
+   */
+  retry: RetryConfig;
+  /**
+   * names an item's unit of work. For the per-key lease
+   */
+  key?: (item: T) => string;
+  /**
+   * how long the lease on a unit of work is held. The job's `maxComputeTime`
+   */
+  lease?: string;
+}
 
 @injectable()
 export class RedisQueue<T> {
   private deadLetterHash: string;
+  private retrySet: string;
+  private retries: number;
+  private timeout: string;
+  private policy?: Required<RetryConfig>;
 
   /**
-   * Creates a redis queue to work jobs in serial order.
+   * Creates a redis queue to work jobs in serial order. Failed work is retried in-process
    * @param name name of the queue to use to run the job
    * @param redis redis instance to hold job items
    * @param retries number of times to retry failed work calls. set to 0 to run single attempts
    * @param timeout minimum timeout before first retry
    */
-  constructor(private name: string, private redis: Redis, private retries = 3, private timeout = "10s") {
+  constructor(name: string, redis: Redis, retries?: number, timeout?: string);
+  /**
+   * Creates a redis queue to work jobs in serial order. Items that throw `RetryError` are
+   * retried from Redis: they wait in `<name>:retry` until due and are worked again
+   * @param name name of the queue to use to run the job
+   * @param redis redis instance to hold job items
+   * @param options the retry policy, and how to name and lease a unit of work
+   */
+  constructor(name: string, redis: Redis, options: QueueOptions<T>);
+  constructor(
+    private name: string,
+    private redis: Redis,
+    retriesOrOptions: number | QueueOptions<T> = 3,
+    timeout = "10s"
+  ) {
     this.deadLetterHash = `${this.name}:dead-letter`;
+    this.retrySet = `${this.name}:retry`;
+    this.timeout = timeout;
+
+    if (typeof retriesOrOptions === "number") {
+      this.retries = retriesOrOptions;
+    } else {
+      this.policy = resolveRetry({ retry: retriesOrOptions.retry });
+      this.retries = this.policy.max_attempts - 1;
+    }
   }
 
   /**
@@ -102,7 +159,7 @@ export class RedisQueue<T> {
     f: (t: T, attempt: number) => Promise<void>,
     logger?: Logger,
     parallelism = 1,
-    counts: ItemCounts = { success: 0, failed: 0 },
+    counts: ItemCounts = { success: 0, failed: 0, retried: 0 },
     onItem?: (outcome: keyof ItemCounts) => void
   ): Promise<ItemCounts> {
     await retryOnRequest(JOB_POLL_RETRIES, JOB_POLL_TIMEOUT, async (attempt: number) => {
@@ -124,18 +181,7 @@ export class RedisQueue<T> {
 
             // backup the job item
             await this.redis.hset(this.deadLetterHash, bkpKey, data);
-
-            try {
-              await retryOnRequest(this.retries, this.timeout, n => handler(data, n));
-            } catch (err) {
-              counts.failed++;
-              onItem?.("failed");
-              continue;
-            }
-
-            counts.success++;
-            onItem?.("success");
-            await this.redis.hdel(this.deadLetterHash, bkpKey);
+            await this.processItem(handler, data, bkpKey, 1, counts, onItem);
           }
         });
 
@@ -151,6 +197,55 @@ export class RedisQueue<T> {
     });
 
     return counts;
+  }
+
+  /**
+   * Run the handler on an item that is backed up in dead-letter and apply the outcome: success
+   * removes the backup, a `RetryError` with attempts left hands the item to the retry set, and
+   * anything else leaves it in dead-letter as a failure. A failed handoff rejects, leaving the
+   * item in dead-letter.
+   */
+  private async processItem(
+    handler: Function,
+    data: string,
+    field: string,
+    attempt: number,
+    counts: ItemCounts,
+    onItem?: (outcome: keyof ItemCounts) => void
+  ) {
+    try {
+      if (this.policy) {
+        await handler(data, attempt);
+      } else {
+        await retryOnRequest(this.retries, this.timeout, n => handler(data, n));
+      }
+    } catch (err) {
+      if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
+        await this.scheduleRetry(field, data, attempt);
+        counts.retried++;
+        onItem?.("retried");
+        return;
+      }
+
+      counts.failed++;
+      onItem?.("failed");
+      return;
+    }
+
+    counts.success++;
+    onItem?.("success");
+    await this.redis.hdel(this.deadLetterHash, field);
+  }
+
+  /**
+   * Move an item from dead-letter to the retry set, due after the delay for the attempt that failed.
+   * The item is kept as the raw JSON it was queued as, so it returns to dead-letter unchanged.
+   */
+  private async scheduleRetry(field: string, data: string, attempt: number) {
+    const due = Date.now() + retryDelay(this.policy.backoff, attempt);
+    const member = JSON.stringify({ id: field, attempt: attempt + 1, item: data });
+
+    await this.redis.eval(SCHEDULE_ITEM_RETRY, 2, this.deadLetterHash, this.retrySet, field, due, member);
   }
 }
 
