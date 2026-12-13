@@ -7,6 +7,7 @@ import { faker } from "@faker-js/faker";
 import sinon from "sinon";
 import { RedisQueue } from "../../src/jobs/queue";
 import { RetryError } from "../../src/retry";
+import { sleep } from "../helpers";
 import chaiAsPromised from "chai-as-promised";
 
 const redisURL = "redis://localhost:6379";
@@ -312,6 +313,90 @@ describe("RedisQueue retrying from Redis", () => {
     expect(entry).to.deep.include({ attempt: 2, item: "7" });
     expect(entry.id).to.be.a("string").with.length.greaterThan(0);
     expect(Number(score)).to.be.within(before + 10_000, after + 10_000);
+  });
+
+  it("should leave an item that throws a plain error in dead-letter and count it failed", async () => {
+    await retryQueue.fill([7]);
+    const counts = { success: 0, failed: 0, retried: 0 };
+
+    await retryQueue.work(
+      async () => {
+        throw new Error("not a request to retry");
+      },
+      undefined,
+      1,
+      counts
+    );
+
+    expect(counts).to.deep.eq({ success: 0, failed: 1, retried: 0 });
+    expect(await redis.zcard(retrySet)).to.eq(0);
+    expect(await redis.hvals(deadLetter)).to.deep.eq(["7"]);
+  });
+
+  describe("workDue", () => {
+    const policy = (delay: string) => ({ retry: { max_attempts: 3, backoff: [delay] } });
+
+    // work() fails every item with a RetryError, which hands it to the retry set due after `delay`
+    async function scheduleRetries(items: number[], delay: string, on: Redis = redis) {
+      const scheduler = new RedisQueue<number>(queueName, on, policy(delay));
+      await scheduler.fill(items);
+      await scheduler.work(async () => {
+        throw new RetryError();
+      });
+    }
+
+    it("should take only the items that are due, with their next attempt", async () => {
+      await scheduleRetries([1], "1ms");
+      await scheduleRetries([2], "1h");
+      await sleep(20);
+
+      const seen: [number, number][] = [];
+      const counts = await retryQueue.workDue(async (item, attempt) => {
+        seen.push([item, attempt]);
+      });
+
+      expect(seen).to.deep.eq([[1, 2]]);
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      // the item that is not due waits, and the one that ran is done
+      expect(await redis.zcard(retrySet)).to.eq(1);
+      expect(await redis.hlen(deadLetter)).to.eq(0);
+    });
+
+    it("should do nothing when no item is due", async () => {
+      await scheduleRetries([1], "1h");
+
+      const counts = await retryQueue.workDue(async () => {
+        throw new Error("nothing was due");
+      });
+
+      expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+      expect(await redis.zcard(retrySet)).to.eq(1);
+    });
+
+    it("should never give one due item to two concurrent callers", async () => {
+      const other = new Redis(redisURL);
+      try {
+        const items = Array.from({ length: 40 }).map((_x, i) => i + 1);
+        await scheduleRetries(items, "1ms");
+        await sleep(20);
+
+        const seen: number[] = [];
+        const record = async (item: number) => {
+          // give the other caller a chance to take the same item
+          await sleep(1);
+          seen.push(item);
+        };
+        const otherQueue = new RedisQueue<number>(queueName, other, policy("1ms"));
+        const [a, b] = await Promise.all([retryQueue.workDue(record), otherQueue.workDue(record)]);
+
+        expect(seen.slice().sort((x, y) => x - y)).to.deep.eq(items);
+        expect(a.success + b.success).to.eq(items.length);
+        expect(await redis.zcard(retrySet)).to.eq(0);
+        expect(await redis.hlen(deadLetter)).to.eq(0);
+      } finally {
+        await other.quit();
+      }
+    });
   });
 });
 

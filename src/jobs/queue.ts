@@ -25,6 +25,23 @@ redis.call("ZADD", KEYS[2], ARGV[2], ARGV[3])
 redis.call("HDEL", KEYS[1], ARGV[1])
 return 1`;
 
+/**
+ * Take one due item out of the retry set and put it back in dead-letter, where an item
+ * in progress lives. It writes the copy before removing the member, so a failure cannot lose
+ * the item, and being a script it hands each due item to one caller across replicas.
+ * KEYS: retry set, dead-letter hash. ARGV: the time now in ms.
+ * Returns the member that was taken, or nil when nothing is due.
+ */
+const POP_DUE = `
+local due = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1], "LIMIT", 0, 1)
+if #due == 0 then
+  return nil
+end
+local entry = cjson.decode(due[1])
+redis.call("HSET", KEYS[2], entry.id, entry.item)
+redis.call("ZREM", KEYS[1], due[1])
+return due[1]`;
+
 const JOB_POLL_RETRIES = 1;
 const JOB_POLL_TIMEOUT = "3s";
 
@@ -164,12 +181,7 @@ export class RedisQueue<T> {
   ): Promise<ItemCounts> {
     await retryOnRequest(JOB_POLL_RETRIES, JOB_POLL_TIMEOUT, async (attempt: number) => {
       try {
-        let handler: Function;
-        if (logger) {
-          handler = wrapHandler(this.name, logger, f);
-        } else {
-          handler = (job: string, attempt: number) => f(JSON.parse(job), attempt);
-        }
+        const handler = this.handlerFor(f, logger);
 
         const work = Array.from({ length: parallelism }).map(async () => {
           while (true) {
@@ -197,6 +209,41 @@ export class RedisQueue<T> {
     });
 
     return counts;
+  }
+
+  /**
+   * Run the function on every item in the retry set that is due, each with the attempt it is
+   * on, under the same outcome rules as `work`. It returns once nothing is due. Each due item
+   * is worked once across replicas.
+   * @param f function works on each item
+   * @param logger optional logger for tracking jobs
+   * @param counts updated as each item finishes, so callers keep the counts if a Redis call fails midway
+   * @returns how many items this call processed, and the outcome of each
+   */
+  async workDue(
+    f: (t: T, attempt: number) => Promise<void>,
+    logger?: Logger,
+    counts: ItemCounts = { success: 0, failed: 0, retried: 0 }
+  ): Promise<ItemCounts> {
+    const handler = this.handlerFor(f, logger);
+
+    while (true) {
+      const popped = await this.redis.eval(POP_DUE, 2, this.retrySet, this.deadLetterHash, Date.now());
+      if (!popped) {
+        return counts;
+      }
+
+      const { id, attempt, item } = JSON.parse(popped as string);
+      await this.processItem(handler, item, id, attempt, counts);
+    }
+  }
+
+  private handlerFor(f: (t: T, attempt: number) => Promise<void>, logger?: Logger): Function {
+    if (logger) {
+      return wrapHandler(this.name, logger, f);
+    }
+
+    return (job: string, attempt: number) => f(JSON.parse(job), attempt);
   }
 
   /**
