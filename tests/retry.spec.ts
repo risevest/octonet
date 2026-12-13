@@ -154,6 +154,16 @@ describe("retryOnRequest", () => {
 });
 
 describe("wrapHandler", () => {
+  it("should pass the info argument through to the wrapped function", async () => {
+    const logger = new Logger({ name: "wrap", serializers: defaultSerializers(), verbose: false });
+    const f = sinon.fake.resolves(undefined);
+    const info = { job_name: "g.j", attempt: 2, max_attempts: 3 };
+
+    await wrapHandler(logger, f)("data", info);
+
+    expect(f.firstCall.args).to.deep.eq(["data", info]);
+  });
+
   const buffer = new Bunyan.RingBuffer({ limit: 5 });
   const logger = new Logger({ name: "wrapper", buffer: buffer, serializers: defaultSerializers() });
 

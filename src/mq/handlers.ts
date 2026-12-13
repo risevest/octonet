@@ -1,4 +1,7 @@
 import { Logger } from "../logging/logger";
+import { DeliveryInfo } from "../retry";
+
+export { DeliveryInfo };
 
 /**
  * A function that takes in data and the handler and runs pre or post processing
@@ -6,20 +9,6 @@ import { Logger } from "../logging/logger";
  * async.
  */
 export type Middleware = (data: any, handler: Function) => Promise<void>;
-
-/**
- * Details of the current delivery, passed to handlers as their second argument
- */
-export interface DeliveryInfo {
-  /**
-   * which delivery this is, starting from 1
-   */
-  attempt: number;
-  /**
-   * the last attempt before the message is given up on
-   */
-  max_attempts: number;
-}
 
 /**
  * Merge multiple middleware into a handler applying them from left to right

@@ -8,6 +8,7 @@ import sinon from "sinon";
 
 import { Logger, defaultSerializers } from "../../src";
 import { Job } from "../../src/jobs/decorators";
+import { RetryError } from "../../src/retry";
 import { JobRunner, acquireLock, releaseLock, runJob } from "../../src/jobs/runner";
 import { JobTelemetry, RUN_OUTCOMES, RunOutcome } from "../../src/jobs/telemetry";
 import { jumpBy, multiply, sleep, withTimePaused } from "../helpers";
@@ -164,6 +165,7 @@ describe("runJob", () => {
       schedule: "0 0 * * *",
       retries: 0,
       timeout: "10ms",
+      retry: { max_attempts: 1, backoff: [] },
       maxComputeTime: "1m",
       job: async () => {},
       ...overrides
@@ -173,6 +175,101 @@ describe("runJob", () => {
   function randomItems() {
     return multiply(faker.datatype.number({ min: 2, max: 15 }), () => faker.datatype.number());
   }
+
+  describe("info argument", () => {
+    it("should give a run without retry attempt 1 of 1 and the tick it was scheduled at", async () => {
+      const handler = sinon.fake.resolves(undefined);
+      const j = randomJob({ job: handler });
+
+      const before = Date.now();
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(handler.callCount).to.eq(1);
+      const [item, info] = handler.firstCall.args;
+      expect(item).to.be.undefined;
+      expect(info).to.include({ job_name: j.name, attempt: 1, max_attempts: 1 });
+      expect(info.scheduled_at).to.be.instanceOf(Date);
+      expect(info.scheduled_at.getMilliseconds()).to.eq(0);
+      expect(info.scheduled_at.getTime()).to.be.within(before - 1000, Date.now());
+      expect(info.key).to.eq(info.scheduled_at.toISOString());
+    });
+
+    it("should give the query the same run info", async () => {
+      const query = sinon.fake.resolves([]);
+      const j = randomJob({ query, job: sinon.fake.resolves(undefined) });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      const [info] = query.firstCall.args;
+      expect(info).to.include({ job_name: j.name, attempt: 1, max_attempts: 1 });
+      expect(info.scheduled_at).to.be.instanceOf(Date);
+    });
+
+    it("should give each item its key and attempt 1 of 1 without scheduled_at", async () => {
+      const handler = sinon.fake.resolves(undefined);
+      const j = randomJob({
+        query: async () => [10, 20],
+        key: (n: number) => `item-${n}`,
+        job: handler
+      });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(handler.callCount).to.eq(2);
+      const infos = handler.getCalls().map(c => c.args);
+      expect(infos[0][0]).to.eq(10);
+      expect(infos[0][1]).to.deep.eq({ job_name: j.name, key: "item-10", attempt: 1, max_attempts: 1 });
+      expect(infos[1][1]).to.deep.eq({ job_name: j.name, key: "item-20", attempt: 1, max_attempts: 1 });
+    });
+
+    // until the retry set and run retries land, execution follows retries and timeout, so the
+    // handler is told the attempts that will really run and not the unused policy
+    it("should report the attempts that run when retry is set without the legacy fields", async () => {
+      const handler = sinon.fake.resolves(undefined);
+      const j = randomJob({ retry: { max_attempts: 5, backoff: ["1s"] }, job: handler });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(handler.callCount).to.eq(1);
+      expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 1 });
+    });
+
+    it("should report the queue's default attempts for items when retries is unset", async () => {
+      const seen: any[] = [];
+      const j = randomJob({
+        retries: undefined,
+        timeout: "1ms",
+        query: async () => [1],
+        job: async (_item, info) => {
+          seen.push(info);
+          throw new RetryError();
+        }
+      });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(seen.map(i => i.attempt)).to.deep.eq([1, 2, 3, 4]);
+      seen.forEach(i => expect(i.max_attempts).to.eq(4));
+    });
+
+    it("should count the legacy in-process retries as attempts", async () => {
+      const attempts: number[] = [];
+      const j = randomJob({
+        retries: 2,
+        retry: { max_attempts: 3, backoff: ["1ms", "2ms"] },
+        job: async (_item, info) => {
+          attempts.push(info.attempt);
+          if (info.attempt < 3) {
+            throw new RetryError();
+          }
+        }
+      });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(attempts).to.deep.eq([1, 2, 3]);
+    });
+  });
 
   async function runWithTelemetry(j: Job<number>) {
     const { meter, reader } = testMeter();
