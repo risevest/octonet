@@ -1,5 +1,5 @@
 import { ExitError, JobInfo, RetryError, retryDelay, wrapHandler } from "../retry";
-import { ItemCounts, JobTelemetry, RunOutcome } from "./telemetry";
+import { ItemCounts, JobTelemetry, RunOutcome, nextDueAfter } from "./telemetry";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { Job, getJobs } from "./decorators";
 import cron, { ScheduledTask } from "node-cron";
@@ -155,6 +155,12 @@ end
 return 1`;
 
 /**
+ * How often retries that have come due are picked up, in ms. A run is only retried when it
+ * is due this long before the job's next tick, so the retry is claimed before the tick takes over
+ */
+export const RETRY_POLL_INTERVAL = ms("5s");
+
+/**
  * Whether a job's failed runs are tried again from Redis. Jobs with a single attempt write
  * none of the run-retry state
  */
@@ -262,6 +268,11 @@ async function failedRun(redis: Redis, token: string, j: Job<any>, info: JobInfo
   if (retriesRuns(j) && err instanceof RetryError) {
     const delay = retryDelay(j.retry.backoff, info.attempt);
     const due = Date.now() + delay;
+    const nextTick = nextDueAfter(j.schedule, info.scheduled_at.getTime());
+    if (nextTick !== null && due > nextTick - RETRY_POLL_INTERVAL) {
+      return { outcome: "failed", error };
+    }
+
     await redis.eval(
       SCHEDULE_RUN_RETRY,
       2,

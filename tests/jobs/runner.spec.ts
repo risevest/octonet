@@ -272,7 +272,9 @@ describe("runJob", () => {
 
   describe("run retries", () => {
     function retryJob(overrides: Partial<Job<number>> = {}) {
+      // yearly, so a delay of seconds is always due before the next tick
       return randomJob({
+        schedule: "0 0 1 1 *",
         retry: { max_attempts: 3, backoff: ["10s", "1m"] },
         job: sinon.fake.rejects(new RetryError(new Error("provider down"))),
         ...overrides
@@ -303,6 +305,46 @@ describe("runJob", () => {
 
       expect(await redis.get(`${j.name}:lock`)).to.eq(state.execution);
       expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, 10_000);
+    });
+
+    describe("next tick", () => {
+      // 30s before the every-minute job's next tick, which is 12:01:00
+      const now = new Date("2026-03-10T12:00:30.000Z");
+      const tick = new Date("2026-03-10T12:01:00.000Z");
+
+      async function runAt(backoff: string[]) {
+        const j = retryJob({ schedule: "* * * * *", retry: { max_attempts: 3, backoff } });
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        const clock = sinon.useFakeTimers({ now, toFake: ["Date"] });
+        try {
+          const error = await runJob(redis, faker.datatype.uuid(), j, logger, telemetry).then(
+            () => null,
+            err => err
+          );
+          return { j, error, points: await collect(reader) };
+        } finally {
+          clock.restore();
+        }
+      }
+
+      it("should retry a run due one poll interval before the next tick", async () => {
+        const { j, error, points } = await runAt(["25s"]);
+
+        expect(error.message).to.eq("provider down");
+        expectOnlyOutcome(points, j.name, "retried");
+        expect(await redis.hget(`${j.name}:run-retry`, "due")).to.eq(String(tick.getTime() - 5000));
+      });
+
+      it("should record failed for a run that would not be due before the next tick", async () => {
+        const { j, error, points } = await runAt(["26s"]);
+
+        expect(error.message).to.eq("provider down");
+        expectOnlyOutcome(points, j.name, "failed");
+        expect(await redis.hexists(`${j.name}:run-retry`, "due")).to.eq(0);
+        expect(await redis.pttl(`${j.name}:lock`)).to.be.above(50_000);
+      });
     });
   });
 
