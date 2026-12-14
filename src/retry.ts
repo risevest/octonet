@@ -191,8 +191,9 @@ export async function retryOnRequest<T = any>(
 const logged = new WeakSet<object>();
 
 /**
- * Note that an error has been logged, along with the error it wraps, so whatever rethrows
- * it further up does not log it again
+ * Note that an error has been logged, along with the error it wraps, so whatever receives
+ * it further up does not log it again. Whoever receives it calls `takeLogged`, which forgets
+ * the note, so an error instance that comes back on a later run is logged again
  */
 export function markLogged(error: unknown) {
   for (const e of [error, (error as { wrapped?: unknown } | undefined)?.wrapped]) {
@@ -203,10 +204,14 @@ export function markLogged(error: unknown) {
 }
 
 /**
- * Whether an error has been logged already, see `markLogged`
+ * Whether an error has been logged since it was marked by `markLogged`. The note is
+ * forgotten, so the next failure with the same error instance is logged
  */
-export function wasLogged(error: unknown) {
-  return typeof error === "object" && error !== null && logged.has(error);
+export function takeLogged(error: unknown) {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  return logged.delete(error);
 }
 
 /**

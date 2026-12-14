@@ -24,9 +24,10 @@ export interface JobMetadata extends JobConfig {
 export interface JobConfig {
   /**
    * how often a failed run or item is attempted and how long to wait between
-   * attempts. When set it takes the place of `retries` and `timeout`, which are
-   * what runs and items are still retried from until the retry set lands. Handlers are
-   * told the attempts that actually run
+   * attempts. When set it takes the place of `retries` and `timeout`. A run that throws
+   * `RetryError` is retried from Redis under this policy. Items are still retried in-process
+   * from `retries` and `timeout` until the runner builds its queues with the policy.
+   * Handlers are told the attempts that actually run
    */
   retry?: RetryConfig;
   /**
@@ -55,8 +56,8 @@ export interface Job<T> extends JobConfig {
   name: string;
   schedule: string;
   /**
-   * the retry policy resolved from `retry`, or from `retries` and `timeout`. Nothing
-   * executes it yet; runs and items still retry from `retries` and `timeout`
+   * the retry policy resolved from `retry`, or from `retries` and `timeout`. Runs retry
+   * from it; items still retry in-process from `retries` and `timeout`
    */
   retry: Required<RetryConfig>;
   query?(info?: JobInfo): Promise<T[]>;
