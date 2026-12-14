@@ -1,4 +1,4 @@
-import { ExitError, JobInfo, RetryError, markLogged, retryDelay, wasLogged, wrapHandler } from "../retry";
+import { ExitError, JobInfo, RetryError, markLogged, retryDelay, takeLogged, wrapHandler } from "../retry";
 import { ItemCounts, JobTelemetry, RunOutcome, nextDueAfter } from "./telemetry";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { Job, getJobs } from "./decorators";
@@ -49,7 +49,7 @@ export class JobRunner {
       j.task = cron.schedule(j.schedule, () =>
         runJob(redis, this.lockID, j, logger, this.telemetry).catch(err => {
           // runs log their own failures
-          if (!wasLogged(err)) {
+          if (!takeLogged(err)) {
             logger.error(err, { job_name: j.name });
           }
         })
@@ -133,15 +133,21 @@ export async function releaseLock(redis: Redis, group: string, owner: string): P
 
 /**
  * Take a job's lock and make this run the latest execution, in one step, for a scheduled
- * start or a claim of a pending retry. A claim only goes ahead once the retry is due. Both
- * take the pending record and return its attempt and `scheduled_at`: a claim runs it, and a
- * start supersedes it. Returns {0} when the retry is not due or another run holds the lock.
- * KEYS: lock, run-retry. ARGV: token, lock period in ms, now in ms, "start" or "claim"
+ * start or a claim of a pending retry. A claim only goes ahead once the retry is due, and
+ * only for the retry whose `scheduled_at` it was told about, since the lock period it asks
+ * for was worked out from that tick. Both take the pending record and return its attempt
+ * and `scheduled_at`: a claim runs it, and a start supersedes it. Returns {0} when the retry
+ * is not due or has changed, or another run holds the lock.
+ * KEYS: lock, run-retry. ARGV: token, lock period in ms, now in ms, "start" or "claim",
+ * the `scheduled_at` expected on a claim
  */
 const CLAIM_RUN = `
 if ARGV[4] == "claim" then
   local due = redis.call("HGET", KEYS[2], "due")
   if not due or tonumber(due) > tonumber(ARGV[3]) then
+    return {0}
+  end
+  if redis.call("HGET", KEYS[2], "scheduled_at") ~= ARGV[5] then
     return {0}
   end
 end
@@ -241,7 +247,19 @@ export async function claimRunRetry<T>(
   telemetry?: JobTelemetry
 ) {
   const token = `${lockID}:${uuid()}`;
-  const [taken, attempt, scheduledAt] = await evalClaim(redis, j, token, "claim");
+  const pendingTick = await redis.hget(runRetryKey(j), "scheduled_at");
+  if (pendingTick === null) {
+    return false;
+  }
+
+  // the retry's lock must not outlive the next tick, or that tick could not start its run
+  const nextTick = nextDueAfter(j.schedule, Number(pendingTick));
+  const period = Math.floor(Math.min(ms(j.maxComputeTime), nextTick === null ? Infinity : nextTick - Date.now()));
+  if (period < 1) {
+    return false;
+  }
+
+  const [taken, attempt, scheduledAt] = await evalClaim(redis, j, token, "claim", period, pendingTick);
   if (taken !== 1) {
     return false;
   }
@@ -256,16 +274,24 @@ export async function claimRunRetry<T>(
  * Run `CLAIM_RUN`. The first value is 1 when the lock was taken, followed by the attempt and
  * `scheduled_at` (ms) of the pending retry it took, if there was one.
  */
-async function evalClaim(redis: Redis, j: Job<any>, token: string, mode: "start" | "claim") {
+async function evalClaim(
+  redis: Redis,
+  j: Job<any>,
+  token: string,
+  mode: "start" | "claim",
+  period = ms(j.maxComputeTime),
+  expectedTick = ""
+) {
   return (await redis.eval(
     CLAIM_RUN,
     2,
     `${j.name}:lock`,
     runRetryKey(j),
     token,
-    ms(j.maxComputeTime),
+    period,
     Date.now(),
-    mode
+    mode,
+    expectedTick
   )) as [number, string?, string?];
 }
 
@@ -313,7 +339,7 @@ async function runOwned<T>(
 
     // retried runs are logged at info below, every other failure is logged here unless the handler did
     if ("error" in result) {
-      if (result.outcome !== "retried" && !wasLogged(result.error)) {
+      if (result.outcome !== "retried" && !takeLogged(result.error)) {
         logger.error(result.error, { job_name: j.name });
       }
       markLogged(result.error);

@@ -346,6 +346,68 @@ describe("runJob", () => {
         expect(await redis.get(`${j.name}:lock`)).to.eq(state.execution);
       });
 
+      describe("the lock of a claimed retry", () => {
+        // an every-minute job at 12:00:10, so its next tick is 12:01:00
+        const start = new Date("2026-03-10T12:00:10.000Z");
+        const tick = new Date("2026-03-10T12:01:00.000Z");
+
+        async function claimAt(failedAt: Date, afterMs: number) {
+          const handler = failsOnce();
+          const j = retryJob({
+            schedule: "* * * * *",
+            maxComputeTime: "1m",
+            retry: { max_attempts: 3, backoff: ["200ms"] },
+            job: handler
+          });
+          const clock = sinon.useFakeTimers({ now: failedAt, toFake: ["Date"] });
+          try {
+            await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+            clock.tick(afterMs);
+            // the lock, shortened to the delay, runs out in real time
+            await sleep(250);
+            const claimed = await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+            return { j, handler, claimed, now: Date.now() };
+          } finally {
+            clock.restore();
+          }
+        }
+
+        it("should not outlive the next tick", async () => {
+          const { j, claimed, now } = await claimAt(start, 300);
+
+          expect(claimed).to.be.true;
+          // not the job's full maxComputeTime, which would run to 12:01:10
+          expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, tick.getTime() - now);
+        });
+
+        it("should not be claimed once the next tick is due", async () => {
+          const { j, handler, claimed } = await claimAt(new Date("2026-03-10T12:00:50.000Z"), 10_500);
+
+          expect(claimed).to.be.false;
+          expect(handler.callCount).to.eq(1);
+          expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+        });
+      });
+
+      it("should not claim a retry that changed after its tick was read", async () => {
+        const handler = failsOnce();
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: handler });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        const tick = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
+        await sleep(200);
+        // a newer run's retry replaced the one that was read
+        sinon.stub(redis, "hget").resolves(String(tick - 1000));
+
+        try {
+          expect(await claimRunRetry(redis, faker.datatype.uuid(), j, logger)).to.be.false;
+        } finally {
+          sinon.restore();
+        }
+
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      });
+
       it("should not claim a retry before it is due, even after the lock has expired", async () => {
         const handler = failsOnce();
         // the lock is shorter than the delay, so it expires well before the retry is due
@@ -1040,6 +1102,37 @@ describe("JobRunner#start", () => {
       const { errorLog } = await tickThatThrows(new RetryError(error), "job", { max_attempts: 1, backoff: [] });
 
       expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
+    });
+
+    describe("an error instance that comes back on later runs", () => {
+      const times = (spy: sinon.SinonSpy, error: Error) => spy.getCalls().filter(c => c.args[0] === error).length;
+
+      it("should be logged as an error on every run", async () => {
+        const error = new Error("cached rejection");
+
+        const first = await tickThatThrows(error, "query");
+        sinon.restore();
+        // the first run's lock would make the second tick a lock loser
+        await redis.flushdb();
+        const second = await tickThatThrows(error, "query");
+
+        expect(times(first.errorLog, error)).to.eq(1);
+        expect(times(second.errorLog, error)).to.eq(1);
+      });
+
+      it("should be logged when the attempts of a run are used up, on every run", async () => {
+        const cause = new Error("shared cause");
+        const exhausted = { max_attempts: 1, backoff: [] };
+
+        const first = await tickThatThrows(new RetryError(cause), "job", exhausted);
+        sinon.restore();
+        // the first run's lock would make the second tick a lock loser
+        await redis.flushdb();
+        const second = await tickThatThrows(new RetryError(cause), "job", exhausted);
+
+        expect(times(first.errorLog, cause)).to.eq(1);
+        expect(times(second.errorLog, cause)).to.eq(1);
+      });
     });
 
     it("should log a failed query as an error once", async () => {
