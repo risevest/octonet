@@ -224,14 +224,14 @@ describe("runJob", () => {
 
     // until the retry set and run retries land, execution follows retries and timeout, so the
     // handler is told the attempts that will really run and not the unused policy
-    it("should report the attempts that run when retry is set without the legacy fields", async () => {
+    it("should report the policy's max_attempts when retry is set without the legacy fields", async () => {
       const handler = sinon.fake.resolves(undefined);
       const j = randomJob({ retry: { max_attempts: 5, backoff: ["1s"] }, job: handler });
 
       await runJob(redis, faker.datatype.uuid(), j, logger);
 
       expect(handler.callCount).to.eq(1);
-      expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 1 });
+      expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 5 });
     });
 
     it("should report the queue's default attempts for items when retries is unset", async () => {
@@ -251,24 +251,6 @@ describe("runJob", () => {
       expect(seen.map(i => i.attempt)).to.deep.eq([1, 2, 3, 4]);
       seen.forEach(i => expect(i.max_attempts).to.eq(4));
     });
-
-    it("should count the legacy in-process retries as attempts", async () => {
-      const attempts: number[] = [];
-      const j = randomJob({
-        retries: 2,
-        retry: { max_attempts: 3, backoff: ["1ms", "2ms"] },
-        job: async (_item, info) => {
-          attempts.push(info.attempt);
-          if (info.attempt < 3) {
-            throw new RetryError();
-          }
-        }
-      });
-
-      await runJob(redis, faker.datatype.uuid(), j, logger);
-
-      expect(attempts).to.deep.eq([1, 2, 3]);
-    });
   });
 
   async function runWithTelemetry(j: Job<number>) {
@@ -287,6 +269,42 @@ describe("runJob", () => {
       expect(points("job.runs", { job_name: name, outcome: o })[0].value).to.eq(o === outcome ? 1 : 0);
     }
   }
+
+  describe("run retries", () => {
+    function retryJob(overrides: Partial<Job<number>> = {}) {
+      return randomJob({
+        retry: { max_attempts: 3, backoff: ["10s", "1m"] },
+        job: sinon.fake.rejects(new RetryError(new Error("provider down"))),
+        ...overrides
+      });
+    }
+
+    it("should record retried, write run-retry and shorten the lock to the delay", async () => {
+      const j = retryJob();
+      const lockID = faker.datatype.uuid();
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+      const before = Date.now();
+      const error = await runJob(redis, lockID, j, logger, telemetry).then(
+        () => null,
+        err => err
+      );
+      const after = Date.now();
+
+      expect(error.message).to.eq("provider down");
+      expectOnlyOutcome(await collect(reader), j.name, "retried");
+
+      const state = await redis.hgetall(`${j.name}:run-retry`);
+      expect(state.execution).to.match(new RegExp(`^${lockID}:`));
+      expect(state.attempt).to.eq("2");
+      expect(Number(state.due)).to.be.within(before + 10_000, after + 10_000);
+      expect(Number(state.scheduled_at)).to.be.within(before - 1000, after);
+
+      expect(await redis.get(`${j.name}:lock`)).to.eq(state.execution);
+      expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, 10_000);
+    });
+  });
 
   it("records success for a simple job", async () => {
     const j = randomJob();
