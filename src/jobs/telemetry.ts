@@ -169,6 +169,14 @@ export class JobTelemetry {
   }
 
   /**
+   * Count a pending run retry that the next scheduled run replaced before it was claimed.
+   * It should have run before that tick, so it counts as a failed run
+   */
+  async recordSuperseded(name: string) {
+    this.runs.add(1, { job_name: name, outcome: "failed" });
+  }
+
+  /**
    * Record how a run ended. `startedAt` must be the value given to `recordStart`: a run
    * that outlived its lock and was replaced doesn't overwrite the replacement's run times or
    * count its outcome (it was counted as abandoned when the replacement started), and a run

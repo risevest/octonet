@@ -188,8 +188,30 @@ export async function retryOnRequest<T = any>(
   return retry<T>(timeouts, shouldRetry, fn);
 }
 
+const logged = new WeakSet<object>();
+
 /**
- * Create a wrapper function that logs input and errror
+ * Note that an error has been logged, along with the error it wraps, so whatever rethrows
+ * it further up does not log it again
+ */
+export function markLogged(error: unknown) {
+  for (const e of [error, (error as { wrapped?: unknown } | undefined)?.wrapped]) {
+    if (typeof e === "object" && e !== null) {
+      logged.add(e);
+    }
+  }
+}
+
+/**
+ * Whether an error has been logged already, see `markLogged`
+ */
+export function wasLogged(error: unknown) {
+  return typeof error === "object" && error !== null && logged.has(error);
+}
+
+/**
+ * Create a wrapper function that logs input and errror. A `RetryError` is the handler asking
+ * for another attempt, so it is logged at info.
  * @param logger octonet logger
  * @param fn function to be wrapped.
  */
@@ -199,7 +221,13 @@ export function wrapHandler<T = any, I = any>(logger: Logger, fn: (t: T, info?: 
     try {
       await fn(data, info);
     } catch (error) {
-      logger.error(error, { data });
+      if (error instanceof RetryError) {
+        // not marked as logged: whoever gives up on the retry logs it as an error
+        logger.log("handler asked for a retry", { data, error: error.message });
+      } else {
+        logger.error(error, { data });
+        markLogged(error);
+      }
       throw error;
     }
   };
