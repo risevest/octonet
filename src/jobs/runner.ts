@@ -1,4 +1,4 @@
-import { ExitError, JobInfo, RetryError, retryOnRequest, wrapHandler } from "../retry";
+import { ExitError, JobInfo, RetryError, retryDelay, wrapHandler } from "../retry";
 import { ItemCounts, JobTelemetry, RunOutcome } from "./telemetry";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { Job, getJobs } from "./decorators";
@@ -127,6 +127,46 @@ export async function releaseLock(redis: Redis, group: string, owner: string): P
 }
 
 /**
+ * Take a job's lock and make this run the latest execution, in one step. Returns 0 when
+ * another run holds the lock.
+ * KEYS: lock, run-retry. ARGV: token, lock period in ms
+ */
+const START_RUN = `
+if not redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2], "NX") then
+  return 0
+end
+redis.call("HSET", KEYS[2], "execution", ARGV[1])
+return 1`;
+
+/**
+ * Record that a run will be tried again, only while it is still the latest execution, and
+ * shorten its lock to the delay so the retry can claim it. The lock is never extended and is
+ * only touched when it still holds this run's token. Returns 0 when a newer run replaced this one.
+ * KEYS: lock, run-retry. ARGV: token, next attempt, due (ms), scheduled_at (ms), delay (ms)
+ */
+const SCHEDULE_RUN_RETRY = `
+if redis.call("HGET", KEYS[2], "execution") ~= ARGV[1] then
+  return 0
+end
+redis.call("HSET", KEYS[2], "attempt", ARGV[2], "due", ARGV[3], "scheduled_at", ARGV[4])
+if redis.call("GET", KEYS[1]) == ARGV[1] and redis.call("PTTL", KEYS[1]) > tonumber(ARGV[5]) then
+  redis.call("PEXPIRE", KEYS[1], ARGV[5])
+end
+return 1`;
+
+/**
+ * Whether a job's failed runs are tried again from Redis. Jobs with a single attempt write
+ * none of the run-retry state
+ */
+function retriesRuns(j: Job<any>) {
+  return j.retry.max_attempts > 1;
+}
+
+function runRetryKey(j: Job<any>) {
+  return `${j.name}:run-retry`;
+}
+
+/**
  * Run the any given job, supporting parallel execution through distributed locks.
  * Only the lock holder runs the query and records the run; every replica helps
  * work the queue.
@@ -137,7 +177,11 @@ export async function releaseLock(redis: Redis, group: string, owner: string): P
  * @param telemetry records run and item metrics when given
  */
 export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger: Logger, telemetry?: JobTelemetry) {
-  const ownsLock = await acquireLock(redis, j.name, lockID, j.maxComputeTime);
+  // each execution locks with its own value, so a run can tell its lock from a later run's
+  const token = `${lockID}:${uuid()}`;
+  const ownsLock = retriesRuns(j)
+    ? (await redis.eval(START_RUN, 2, `${j.name}:lock`, runRetryKey(j), token, ms(j.maxComputeTime))) === 1
+    : await acquireLock(redis, j.name, token, j.maxComputeTime);
   const queue = new RedisQueue(j.name, redis, j.retries, j.timeout);
   const scheduledAt = new Date(Math.floor(Date.now() / 1000) * 1000);
 
@@ -146,6 +190,23 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
     return;
   }
 
+  return runOwned(redis, token, j, queue, runInfo(j, scheduledAt, 1), logger, telemetry);
+}
+
+/**
+ * Run a job whose lock this execution holds, and record how it went.
+ * @param token the lock value of this execution
+ * @param info the attempt being run and the tick it belongs to
+ */
+async function runOwned<T>(
+  redis: Redis,
+  token: string,
+  j: Job<T>,
+  queue: RedisQueue<T>,
+  info: JobInfo,
+  logger: Logger,
+  telemetry?: JobTelemetry
+) {
   return trace.getTracer("@risemaxi/octonet").startActiveSpan(`job ${j.name}`, async span => {
     const startedAt = Date.now();
     let result: RunResult;
@@ -157,13 +218,13 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
 
     try {
       if (j.query) {
-        result = await runQuery(j, queue, scheduledAt, logger, telemetry, startedAt);
+        result = await runQuery(j, queue, info, logger, telemetry, startedAt);
       } else {
-        await retryOnRequest(j.retries, j.timeout, attempt => j.job(undefined, runInfo(j, scheduledAt, attempt)));
+        await j.job(undefined, info);
         result = { outcome: "success" };
       }
     } catch (err) {
-      result = { outcome: "failed", error: unwrap(err) };
+      result = await failedRun(redis, token, j, info, err);
     }
 
     const duration = (Date.now() - startedAt) / 1000;
@@ -193,6 +254,31 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
   });
 }
 
+/**
+ * Decide what a run that threw becomes: a retry when it asked for one, otherwise failed
+ */
+async function failedRun(redis: Redis, token: string, j: Job<any>, info: JobInfo, err: any): Promise<RunResult> {
+  const error = unwrap(err);
+  if (retriesRuns(j) && err instanceof RetryError) {
+    const delay = retryDelay(j.retry.backoff, info.attempt);
+    const due = Date.now() + delay;
+    await redis.eval(
+      SCHEDULE_RUN_RETRY,
+      2,
+      `${j.name}:lock`,
+      runRetryKey(j),
+      token,
+      info.attempt + 1,
+      due,
+      info.scheduled_at.getTime(),
+      delay
+    );
+    return { outcome: "retried", error };
+  }
+
+  return { outcome: "failed", error };
+}
+
 type RunResult =
   | { outcome: Extract<RunOutcome, "success" | "partial"> }
   | { outcome: Exclude<RunOutcome, "success">; error: Error };
@@ -204,7 +290,7 @@ type RunResult =
 async function runQuery<T>(
   j: Job<T>,
   queue: RedisQueue<T>,
-  scheduledAt: Date,
+  info: JobInfo,
   logger: Logger,
   telemetry?: JobTelemetry,
   runStart?: number
@@ -216,7 +302,7 @@ async function runQuery<T>(
   } else {
     let source: T[] | AsyncGenerator<T[]>;
     try {
-      source = await j.query(runInfo(j, scheduledAt, 1));
+      source = await j.query(info);
     } catch (err) {
       error = unwrap(err);
     }
@@ -297,15 +383,14 @@ async function workQueue<T>(
  * What a run's handler and query are told about the attempt. The key is the tick it
  * was scheduled at, so every attempt of one run shares it.
  *
- * `max_attempts` is what `retryOnRequest` runs from `retries`, not `j.retry`, which nothing
- * executes yet. Switch it to `j.retry.max_attempts` when run retries land.
+ * `max_attempts` is the job's policy, which `retries` and `timeout` map into when `retry` is not set.
  */
 function runInfo(j: Job<any>, scheduledAt: Date, attempt: number): JobInfo {
   return {
     job_name: j.name,
     key: scheduledAt.toISOString(),
     attempt,
-    max_attempts: (j.retries ?? 0) + 1,
+    max_attempts: j.retry.max_attempts,
     scheduled_at: scheduledAt
   };
 }

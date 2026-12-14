@@ -6,7 +6,7 @@ import ms from "ms";
 import { Logger } from "../logging/logger";
 import { Job } from "./decorators";
 
-export const RUN_OUTCOMES = ["success", "failed", "query_failed", "partial", "abandoned"] as const;
+export const RUN_OUTCOMES = ["success", "failed", "query_failed", "partial", "abandoned", "retried"] as const;
 export type RunOutcome = (typeof RUN_OUTCOMES)[number];
 
 export interface ItemCounts {
