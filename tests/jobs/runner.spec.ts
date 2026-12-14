@@ -9,7 +9,7 @@ import sinon from "sinon";
 import { Logger, defaultSerializers } from "../../src";
 import { Job } from "../../src/jobs/decorators";
 import { RetryError } from "../../src/retry";
-import { JobRunner, acquireLock, releaseLock, runJob } from "../../src/jobs/runner";
+import { JobRunner, acquireLock, claimRunRetry, releaseLock, runJob } from "../../src/jobs/runner";
 import { JobTelemetry, RUN_OUTCOMES, RunOutcome } from "../../src/jobs/telemetry";
 import { jumpBy, multiply, sleep, withTimePaused } from "../helpers";
 import { GROUP_NAME, dataSpy, normalSpy, querySpy } from "./helpers/decorators";
@@ -224,14 +224,14 @@ describe("runJob", () => {
 
     // until the retry set and run retries land, execution follows retries and timeout, so the
     // handler is told the attempts that will really run and not the unused policy
-    it("should report the attempts that run when retry is set without the legacy fields", async () => {
+    it("should report the policy's max_attempts when retry is set without the legacy fields", async () => {
       const handler = sinon.fake.resolves(undefined);
       const j = randomJob({ retry: { max_attempts: 5, backoff: ["1s"] }, job: handler });
 
       await runJob(redis, faker.datatype.uuid(), j, logger);
 
       expect(handler.callCount).to.eq(1);
-      expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 1 });
+      expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 5 });
     });
 
     it("should report the queue's default attempts for items when retries is unset", async () => {
@@ -251,24 +251,6 @@ describe("runJob", () => {
       expect(seen.map(i => i.attempt)).to.deep.eq([1, 2, 3, 4]);
       seen.forEach(i => expect(i.max_attempts).to.eq(4));
     });
-
-    it("should count the legacy in-process retries as attempts", async () => {
-      const attempts: number[] = [];
-      const j = randomJob({
-        retries: 2,
-        retry: { max_attempts: 3, backoff: ["1ms", "2ms"] },
-        job: async (_item, info) => {
-          attempts.push(info.attempt);
-          if (info.attempt < 3) {
-            throw new RetryError();
-          }
-        }
-      });
-
-      await runJob(redis, faker.datatype.uuid(), j, logger);
-
-      expect(attempts).to.deep.eq([1, 2, 3]);
-    });
   });
 
   async function runWithTelemetry(j: Job<number>) {
@@ -287,6 +269,477 @@ describe("runJob", () => {
       expect(points("job.runs", { job_name: name, outcome: o })[0].value).to.eq(o === outcome ? 1 : 0);
     }
   }
+
+  describe("run retries", () => {
+    function retryJob(overrides: Partial<Job<number>> = {}) {
+      // yearly, so a delay of seconds is always due before the next tick
+      return randomJob({
+        schedule: "0 0 1 1 *",
+        retry: { max_attempts: 3, backoff: ["10s", "1m"] },
+        job: sinon.fake.rejects(new RetryError(new Error("provider down"))),
+        ...overrides
+      });
+    }
+
+    it("should record retried, write run-retry and shorten the lock to the delay", async () => {
+      const j = retryJob();
+      const lockID = faker.datatype.uuid();
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+      const before = Date.now();
+      const error = await runJob(redis, lockID, j, logger, telemetry).then(
+        () => null,
+        err => err
+      );
+      const after = Date.now();
+
+      expect(error.message).to.eq("provider down");
+      expectOnlyOutcome(await collect(reader), j.name, "retried");
+
+      const state = await redis.hgetall(`${j.name}:run-retry`);
+      expect(state.execution).to.match(new RegExp(`^${lockID}:`));
+      expect(state.attempt).to.eq("2");
+      expect(Number(state.due)).to.be.within(before + 10_000, after + 10_000);
+      expect(Number(state.scheduled_at)).to.be.within(before - 1000, after);
+
+      expect(await redis.get(`${j.name}:lock`)).to.eq(state.execution);
+      expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, 10_000);
+    });
+
+    describe("claiming", () => {
+      const failure = (run: Promise<unknown>) =>
+        run.then(
+          () => null,
+          err => err
+        );
+
+      // fails once, then succeeds, so the claimed attempt can be told apart
+      function failsOnce() {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        return handler;
+      }
+
+      it("should let one of two replicas claim a due retry and run it as attempt 2 of the same tick", async () => {
+        const handler = failsOnce();
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["300ms"] }, job: handler });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        const scheduledAt = await redis.hget(`${j.name}:run-retry`, "scheduled_at");
+
+        await sleep(400);
+        const claims = await Promise.all([
+          claimRunRetry(redis, faker.datatype.uuid(), j, logger),
+          claimRunRetry(redis, faker.datatype.uuid(), j, logger)
+        ]);
+
+        expect(claims.filter(c => c)).to.have.length(1);
+        expect(handler.callCount).to.eq(2);
+        const info = handler.secondCall.args[1];
+        expect(info).to.include({ job_name: j.name, attempt: 2, max_attempts: 3 });
+        expect(info.scheduled_at.getTime()).to.eq(Number(scheduledAt));
+        expect(info.key).to.eq(info.scheduled_at.toISOString());
+
+        const state = await redis.hgetall(`${j.name}:run-retry`);
+        expect(state).to.have.keys(["execution"]);
+        expect(await redis.get(`${j.name}:lock`)).to.eq(state.execution);
+      });
+
+      describe("the lock of a claimed retry", () => {
+        // an every-minute job at 12:00:10, so its next tick is 12:01:00
+        const start = new Date("2026-03-10T12:00:10.000Z");
+        const tick = new Date("2026-03-10T12:01:00.000Z");
+
+        async function claimAt(failedAt: Date, afterMs: number) {
+          const handler = failsOnce();
+          const j = retryJob({
+            schedule: "* * * * *",
+            maxComputeTime: "1m",
+            retry: { max_attempts: 3, backoff: ["200ms"] },
+            job: handler
+          });
+          const clock = sinon.useFakeTimers({ now: failedAt, toFake: ["Date"] });
+          try {
+            await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+            clock.tick(afterMs);
+            // the lock, shortened to the delay, runs out in real time
+            await sleep(250);
+            const claimed = await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+            return { j, handler, claimed, now: Date.now() };
+          } finally {
+            clock.restore();
+          }
+        }
+
+        it("should not outlive the next tick", async () => {
+          const { j, claimed, now } = await claimAt(start, 300);
+
+          expect(claimed).to.be.true;
+          // not the job's full maxComputeTime, which would run to 12:01:10
+          expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, tick.getTime() - now);
+        });
+
+        it("should not be claimed once the next tick is due", async () => {
+          const { j, handler, claimed } = await claimAt(new Date("2026-03-10T12:00:50.000Z"), 10_500);
+
+          expect(claimed).to.be.false;
+          expect(handler.callCount).to.eq(1);
+          expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+        });
+      });
+
+      it("should not claim a retry that changed after its tick was read", async () => {
+        const handler = failsOnce();
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: handler });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        const tick = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
+        await sleep(200);
+        // a newer run's retry replaced the one that was read
+        sinon.stub(redis, "hget").resolves(String(tick - 1000));
+
+        try {
+          expect(await claimRunRetry(redis, faker.datatype.uuid(), j, logger)).to.be.false;
+        } finally {
+          sinon.restore();
+        }
+
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      });
+
+      it("should not claim a retry before it is due, even after the lock has expired", async () => {
+        const handler = failsOnce();
+        // the lock is shorter than the delay, so it expires well before the retry is due
+        const j = retryJob({ maxComputeTime: "300ms", retry: { max_attempts: 3, backoff: ["10s"] }, job: handler });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        await sleep(400);
+        expect(await redis.exists(`${j.name}:lock`)).to.eq(0);
+
+        const claimed = await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+
+        expect(claimed).to.be.false;
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      });
+
+      it("should not claim a due retry while another run holds the lock", async () => {
+        const handler = failsOnce();
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: handler });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        await redis.set(`${j.name}:lock`, "another-run", "PX", 5000);
+        await sleep(200);
+
+        const claimed = await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+
+        expect(claimed).to.be.false;
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+        expect(await redis.get(`${j.name}:lock`)).to.eq("another-run");
+      });
+    });
+
+    describe("a query that throws RetryError", () => {
+      const failure = (run: Promise<unknown>) =>
+        run.then(
+          () => null,
+          err => err
+        );
+
+      function queryJob(query: Job<number>["query"], overrides: Partial<Job<number>> = {}) {
+        return retryJob({
+          query,
+          key: (n: number) => `item-${n}`,
+          job: sinon.fake.resolves(undefined),
+          retry: { max_attempts: 3, backoff: ["100ms"] },
+          ...overrides
+        });
+      }
+
+      it("should retry the run before anything is queued, with the same tick", async () => {
+        const query = sinon.stub();
+        query.onFirstCall().rejects(new RetryError(new Error("oracle down")));
+        query.resolves([1, 2]);
+        const j = queryJob(query);
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        const error = await failure(runJob(redis, faker.datatype.uuid(), j, logger, telemetry));
+
+        expect(error.message).to.eq("oracle down");
+        expectOnlyOutcome(await collect(reader), j.name, "retried");
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+        expect((j.job as sinon.SinonSpy).called).to.be.false;
+
+        const scheduledAt = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
+        await sleep(200);
+        expect(await claimRunRetry(redis, faker.datatype.uuid(), j, logger)).to.be.true;
+
+        expect(query.callCount).to.eq(2);
+        const info = query.secondCall.args[0];
+        expect(info).to.include({ attempt: 2, max_attempts: 3 });
+        expect(info.scheduled_at.getTime()).to.eq(scheduledAt);
+        expect((j.job as sinon.SinonSpy).callCount).to.eq(2);
+      });
+
+      it("should retry the run when a query that yields chunks throws before the first one", async () => {
+        const query = async function* (): AsyncGenerator<number[]> {
+          throw new RetryError(new Error("oracle down"));
+        };
+        const j = queryJob(query as unknown as Job<number>["query"]);
+
+        const error = await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+
+        expect(error.message).to.eq("oracle down");
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      });
+
+      it("should not retry a run that queued items before the query threw", async () => {
+        const query = async function* () {
+          yield [1];
+          throw new RetryError(new Error("oracle down"));
+        };
+        const j = queryJob(query as unknown as Job<number>["query"]);
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        const error = await failure(runJob(redis, faker.datatype.uuid(), j, logger, telemetry));
+
+        expect(error.message).to.eq("oracle down");
+        expectOnlyOutcome(await collect(reader), j.name, "partial");
+        expect((j.job as sinon.SinonSpy).callCount).to.eq(1);
+        expect(await redis.hgetall(`${j.name}:run-retry`)).to.have.keys(["execution"]);
+      });
+
+      it("should record query_failed when the last attempt throws", async () => {
+        const query = sinon.stub().rejects(new RetryError(new Error("oracle down")));
+        const j = queryJob(query, { retry: { max_attempts: 2, backoff: ["100ms"] } });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        await sleep(200);
+
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+        const error = await failure(claimRunRetry(redis, faker.datatype.uuid(), j, logger, telemetry));
+
+        expect(error.message).to.eq("oracle down");
+        expectOnlyOutcome(await collect(reader), j.name, "query_failed");
+        expect(await redis.hgetall(`${j.name}:run-retry`)).to.have.keys(["execution"]);
+      });
+    });
+
+    describe("when the retry cannot be saved", () => {
+      it("should record failed with the run's own error and log the save failure", async () => {
+        const j = retryJob();
+        const failure = new Error("redis went away");
+        const original = redis.eval.bind(redis) as (...args: any[]) => Promise<unknown>;
+        sinon
+          .stub(redis, "eval")
+          .callsFake(((script: string, ...args: any[]) =>
+            script.includes('"due", ARGV[3]') ? Promise.reject(failure) : original(script, ...args)) as any);
+        const errorLog = sinon.spy(logger, "error");
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        try {
+          const error = await runJob(redis, faker.datatype.uuid(), j, logger, telemetry).then(
+            () => null,
+            err => err
+          );
+
+          expect(error.message).to.eq("provider down");
+          expectOnlyOutcome(await collect(reader), j.name, "failed");
+          expect(errorLog.calledWith(failure)).to.be.true;
+          expect(await redis.hgetall(`${j.name}:run-retry`)).to.have.keys(["execution"]);
+        } finally {
+          sinon.restore();
+        }
+      });
+    });
+
+    describe("attempts used up", () => {
+      it("should record failed and schedule nothing when the last attempt throws RetryError", async () => {
+        const j = retryJob({ retry: { max_attempts: 2, backoff: ["100ms"] } });
+        await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+        await sleep(200);
+
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+        const error = await claimRunRetry(redis, faker.datatype.uuid(), j, logger, telemetry).then(
+          () => null,
+          err => err
+        );
+
+        expect(error.message).to.eq("provider down");
+        expect((j.job as sinon.SinonSpy).callCount).to.eq(2);
+        expectOnlyOutcome(await collect(reader), j.name, "failed");
+        const state = await redis.hgetall(`${j.name}:run-retry`);
+        expect(state).to.have.keys(["execution"]);
+        expect(await redis.pttl(`${j.name}:lock`)).to.be.above(50_000);
+      });
+    });
+
+    describe("a run that a newer run replaced", () => {
+      // run A outlives its lock, run B starts in its place, then A throws RetryError
+      async function replacedRun(finishAfter: number) {
+        let release: () => void;
+        const blocked = new Promise<void>(resolve => (release = resolve));
+        const handler = sinon.stub();
+        handler.onFirstCall().callsFake(async () => {
+          await blocked;
+          throw new RetryError(new Error("provider down"));
+        });
+        handler.resolves(undefined);
+        const j = retryJob({ maxComputeTime: "500ms", retry: { max_attempts: 3, backoff: ["50ms"] }, job: handler });
+        const finished = sinon.spy(logger, "log");
+
+        try {
+          const a = runJob(redis, faker.datatype.uuid(), j, logger).then(
+            () => null,
+            err => err
+          );
+          await sleep(600);
+          await runJob(redis, faker.datatype.uuid(), j, logger);
+          const lockBefore = await redis.get(`${j.name}:lock`);
+          await sleep(finishAfter);
+          release();
+          const error = await a;
+          const outcome = finished
+            .getCalls()
+            .map(c => c.args as [string, any])
+            .filter(([message, fields]) => message === "job finished" && fields.error === "provider down")
+            .map(([, fields]) => fields.outcome);
+          return { j, error, outcome, lockBefore };
+        } finally {
+          finished.restore();
+        }
+      }
+
+      it("should not schedule a retry or shorten the new run's lock", async () => {
+        const { j, error, outcome, lockBefore } = await replacedRun(0);
+
+        expect(error.message).to.eq("provider down");
+        expect(outcome).to.deep.eq(["failed"]);
+        expect(await redis.get(`${j.name}:lock`)).to.eq(lockBefore);
+        expect(await redis.pttl(`${j.name}:lock`)).to.be.above(200);
+        const state = await redis.hgetall(`${j.name}:run-retry`);
+        expect(state).to.have.keys(["execution"]);
+        expect(state.execution).to.eq(lockBefore);
+      });
+
+      it("should leave a lock it no longer holds alone while still scheduling its own retry", async () => {
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["50ms"] } });
+        // another holder takes the lock while this run is still the latest execution
+        j.job = async () => {
+          await redis.set(`${j.name}:lock`, "another-holder", "PX", 5000);
+          throw new RetryError(new Error("provider down"));
+        };
+
+        const error = await runJob(redis, faker.datatype.uuid(), j, logger).then(
+          () => null,
+          err => err
+        );
+
+        expect(error.message).to.eq("provider down");
+        expect(await redis.get(`${j.name}:lock`)).to.eq("another-holder");
+        expect(await redis.pttl(`${j.name}:lock`)).to.be.above(1000);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      });
+
+      it("should not schedule a retry after the new run's lock has expired", async () => {
+        const { j, error, outcome } = await replacedRun(600);
+
+        expect(error.message).to.eq("provider down");
+        expect(outcome).to.deep.eq(["failed"]);
+        expect(await redis.exists(`${j.name}:lock`)).to.eq(0);
+        expect(await redis.hgetall(`${j.name}:run-retry`)).to.have.keys(["execution"]);
+      });
+    });
+
+    describe("a scheduled run that finds a pending retry", () => {
+      it("should count the retry failed and start at attempt 1 with its own tick", async () => {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["200ms"] }, job: handler });
+        await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+        const firstTick = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
+        // the next tick finds the retry due but not claimed, and the lock expired
+        await sleep(1100);
+
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+        await runJob(redis, faker.datatype.uuid(), j, logger, telemetry);
+
+        expect(handler.callCount).to.eq(2);
+        const info = handler.secondCall.args[1];
+        expect(info).to.include({ attempt: 1, max_attempts: 3 });
+        expect(info.scheduled_at.getTime()).to.be.above(firstTick);
+
+        const points = await collect(reader);
+        expect(points("job.runs", { job_name: j.name, outcome: "failed" })[0].value).to.eq(1);
+        expect(points("job.runs", { job_name: j.name, outcome: "success" })[0].value).to.eq(1);
+        expect(await redis.hgetall(`${j.name}:run-retry`)).to.have.keys(["execution"]);
+      });
+
+      it("should leave the retry alone on a replica that does not get the lock", async () => {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["10s"] }, job: handler });
+        await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+        await redis.set(`${j.name}:lock`, "another-run", "PX", 5000);
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        await runJob(redis, faker.datatype.uuid(), j, logger, telemetry);
+
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+        const points = await collect(reader);
+        expect(points("job.runs", { job_name: j.name, outcome: "failed" })[0].value).to.eq(0);
+      });
+    });
+
+    describe("next tick", () => {
+      // 30s before the every-minute job's next tick, which is 12:01:00
+      const now = new Date("2026-03-10T12:00:30.000Z");
+      const tick = new Date("2026-03-10T12:01:00.000Z");
+
+      async function runAt(backoff: string[]) {
+        const j = retryJob({ schedule: "* * * * *", retry: { max_attempts: 3, backoff } });
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+        const clock = sinon.useFakeTimers({ now, toFake: ["Date"] });
+        try {
+          const error = await runJob(redis, faker.datatype.uuid(), j, logger, telemetry).then(
+            () => null,
+            err => err
+          );
+          return { j, error, points: await collect(reader) };
+        } finally {
+          clock.restore();
+        }
+      }
+
+      it("should retry a run due one poll interval before the next tick", async () => {
+        const { j, error, points } = await runAt(["25s"]);
+
+        expect(error.message).to.eq("provider down");
+        expectOnlyOutcome(points, j.name, "retried");
+        expect(await redis.hget(`${j.name}:run-retry`, "due")).to.eq(String(tick.getTime() - 5000));
+      });
+
+      it("should record failed for a run that would not be due before the next tick", async () => {
+        const { j, error, points } = await runAt(["26s"]);
+
+        expect(error.message).to.eq("provider down");
+        expectOnlyOutcome(points, j.name, "failed");
+        expect(await redis.hexists(`${j.name}:run-retry`, "due")).to.eq(0);
+        expect(await redis.pttl(`${j.name}:lock`)).to.be.above(50_000);
+      });
+    });
+  });
 
   it("records success for a simple job", async () => {
     const j = randomJob();
@@ -595,6 +1048,110 @@ describe("JobRunner#start", () => {
     await Promise.all(callbacks.map(fn => fn()));
 
     expect(errorLog.calledWith(failure)).to.be.true;
+  });
+
+  describe("a scheduled run that throws", () => {
+    // run one tick of a job on the shared runner, with the given part of it made to throw
+    async function tickThatThrows(error: Error, part: "job" | "query" = "job", retry?: Job<any>["retry"]) {
+      const name = part === "job" ? "override" : "data";
+      const j = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.${name}`);
+      const original = { [part]: j[part], retry: j.retry };
+      j[part] = async () => {
+        throw error;
+      };
+      j.retry = retry ?? j.retry;
+
+      const callbacks: (() => Promise<void>)[] = [];
+      sinon.stub(cron, "schedule").callsFake((_expr: string, fn: any) => {
+        callbacks.push(fn);
+        return { stop: () => {} } as any;
+      });
+      try {
+        await runner.start(redis, logger);
+        const errorLog = sinon.spy(logger, "error");
+        const infoLog = sinon.spy(logger, "log");
+        await callbacks[(runner as any).jobs.indexOf(j)]();
+        return { errorLog, infoLog };
+      } finally {
+        j[part] = original[part];
+        j.retry = original.retry;
+      }
+    }
+
+    it("should log a retried run at info and not as an error", async () => {
+      const error = new Error("provider down");
+
+      const { errorLog, infoLog } = await tickThatThrows(new RetryError(error));
+
+      expect(errorLog.calledWith(error)).to.be.false;
+      const finished = infoLog.getCalls().filter(c => c.args[0] === "job finished");
+      expect(finished.map(c => (c.args[1] as any).outcome)).to.deep.eq(["retried"]);
+    });
+
+    it("should log a failed run as an error once", async () => {
+      const error = new Error("not retryable");
+
+      const { errorLog } = await tickThatThrows(error);
+
+      expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
+    });
+
+    it("should log a run whose attempts are used up as an error once", async () => {
+      const error = new Error("provider down");
+
+      const { errorLog } = await tickThatThrows(new RetryError(error), "job", { max_attempts: 1, backoff: [] });
+
+      expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
+    });
+
+    describe("an error instance that comes back on later runs", () => {
+      const times = (spy: sinon.SinonSpy, error: Error) => spy.getCalls().filter(c => c.args[0] === error).length;
+
+      it("should be logged as an error on every run", async () => {
+        const error = new Error("cached rejection");
+
+        const first = await tickThatThrows(error, "query");
+        sinon.restore();
+        // the first run's lock would make the second tick a lock loser
+        await redis.flushdb();
+        const second = await tickThatThrows(error, "query");
+
+        expect(times(first.errorLog, error)).to.eq(1);
+        expect(times(second.errorLog, error)).to.eq(1);
+      });
+
+      it("should be logged when the attempts of a run are used up, on every run", async () => {
+        const cause = new Error("shared cause");
+        const exhausted = { max_attempts: 1, backoff: [] };
+
+        const first = await tickThatThrows(new RetryError(cause), "job", exhausted);
+        sinon.restore();
+        // the first run's lock would make the second tick a lock loser
+        await redis.flushdb();
+        const second = await tickThatThrows(new RetryError(cause), "job", exhausted);
+
+        expect(times(first.errorLog, cause)).to.eq(1);
+        expect(times(second.errorLog, cause)).to.eq(1);
+      });
+    });
+
+    it("should log a failed query as an error once", async () => {
+      const error = new Error("query broke");
+
+      const { errorLog } = await tickThatThrows(error, "query");
+
+      expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
+    });
+
+    it("should log a retried query at info and not as an error", async () => {
+      const error = new Error("oracle down");
+
+      const { errorLog, infoLog } = await tickThatThrows(new RetryError(error), "query");
+
+      expect(errorLog.calledWith(error)).to.be.false;
+      const finished = infoLog.getCalls().filter(c => c.args[0] === "job finished");
+      expect(finished.map(c => (c.args[1] as any).outcome)).to.deep.eq(["retried"]);
+    });
   });
 
   it("should close the previous telemetry when started again", async () => {
