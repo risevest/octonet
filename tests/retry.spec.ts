@@ -12,6 +12,7 @@ import {
   retryOnError,
   retryOnRequest,
   retryTimeouts,
+  takeLogged,
   wrapHandler
 } from "../src/retry";
 
@@ -197,6 +198,21 @@ describe("wrapHandler", () => {
     const [call1, call2] = buffer.records;
     expect(call1.data).to.eq(arg1);
     expect(call2.data).to.eq(arg2);
+  });
+
+  it("should leave a RetryError to whoever gives up on it, since it asks for another attempt", async () => {
+    const error = new RetryError(new Error("provider down"));
+    const f = sinon.spy((_x: number) => {
+      throw error;
+    });
+    const fn = wrapHandler(logger, f);
+
+    await fn(1).catch(() => {});
+
+    // only the call is logged: no error, and nothing marks the failure as logged
+    expect(buffer.records).to.have.length(1);
+    expect(takeLogged(error)).to.be.false;
+    expect(takeLogged(error.wrapped)).to.be.false;
   });
 
   it("should log faied function calls", async () => {

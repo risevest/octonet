@@ -1,5 +1,5 @@
 import { faker } from "@faker-js/faker";
-import { metrics } from "@opentelemetry/api";
+import { metrics, trace } from "@opentelemetry/api";
 import { expect } from "chai";
 import { Container } from "inversify";
 import IORedis, { Redis } from "ioredis";
@@ -439,6 +439,74 @@ describe("runJob", () => {
       });
     });
 
+    describe("what a run reports about its attempt", () => {
+      // the fields of the "job finished" lines of the logger
+      const finished = (spy: sinon.SinonSpy) =>
+        spy
+          .getCalls()
+          .map(c => c.args as [string, Record<string, unknown>])
+          .filter(([message]) => message === "job finished")
+          .map(([, fields]) => fields);
+
+      function failsOnce() {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        return handler;
+      }
+
+      it("should log the attempt, the limit and the key on the finished line, retried at info", async () => {
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+        const infoLog = sinon.spy(logger, "log");
+        const errorLog = sinon.spy(logger, "error");
+
+        try {
+          await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+          await sleep(200);
+          await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+        } finally {
+          infoLog.restore();
+          errorLog.restore();
+        }
+
+        const [first, second] = finished(infoLog);
+        expect(first).to.include({ outcome: "retried", attempt: 1, max_attempts: 3, error: "provider down" });
+        expect(second).to.include({ outcome: "success", attempt: 2, max_attempts: 3 });
+        expect(first.key).to.be.a("string");
+        expect(second.key).to.eq(first.key);
+        expect(errorLog.getCalls().filter(c => (c.args[0] as Error).message === "provider down")).to.have.length(0);
+      });
+
+      it("should put the attempt on the span", async () => {
+        const attributes: [string, unknown][] = [];
+        const span = {
+          setAttribute: (key: string, value: unknown) => attributes.push([key, value]),
+          recordException: () => {},
+          setStatus: () => {},
+          end: () => {}
+        };
+        trace.disable();
+        trace.setGlobalTracerProvider({
+          getTracer: () => ({
+            startSpan: () => span,
+            startActiveSpan: (_name: string, ...rest: unknown[]) =>
+              (rest[rest.length - 1] as (s: unknown) => unknown)(span)
+          })
+        } as unknown as Parameters<typeof trace.setGlobalTracerProvider>[0]);
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+
+        try {
+          await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+          await sleep(200);
+          await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+        } finally {
+          trace.disable();
+        }
+
+        expect(attributes.filter(([key]) => key === "job.attempt").map(([, value]) => value)).to.deep.eq([1, 2]);
+      });
+    });
+
     describe("the items of a job that retries", () => {
       const failure = (run: Promise<unknown>) =>
         run.then(
@@ -468,6 +536,55 @@ describe("runJob", () => {
         expect(handler.callCount).to.eq(1);
         expect(await redis.zcard(`${j.name}:retry`)).to.eq(1);
         expect(await redis.hlen(`${j.name}:dead-letter`)).to.eq(0);
+      });
+
+      async function runWithTelemetry(j: Job<number>) {
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+        await runJob(redis, faker.datatype.uuid(), j, logger, telemetry);
+        return collect(reader);
+      }
+
+      it("should count retried items and leave their run a success", async () => {
+        const handler = sinon.stub();
+        handler.onCall(0).rejects(new RetryError(new Error("provider down")));
+        handler.onCall(1).rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        const j = retryJob({
+          query: async () => [1, 2],
+          key: (n: number) => `item-${n}`,
+          job: handler,
+          retry: { max_attempts: 3, backoff: ["10s"] }
+        });
+
+        const points = await runWithTelemetry(j);
+
+        // only items that end in dead-letter make a run partial
+        expectOnlyOutcome(points, j.name, "success");
+        const items = (outcome: string) => points("job.items", { job_name: j.name, outcome })[0].value;
+        expect([items("retried"), items("success"), items("failed")]).to.deep.eq([2, 0, 0]);
+        expect(points("job.last_run.items", { job_name: j.name, outcome: "retried" })[0].value).to.eq(2);
+      });
+
+      it("should not count a copy that waits for the lease of its key", async () => {
+        const handler = sinon.stub().resolves(undefined);
+        const j = retryJob({
+          query: async () => [1],
+          key: (n: number) => `item-${n}`,
+          job: handler,
+          retry: { max_attempts: 3, backoff: ["10s"] }
+        });
+        // another copy of the same unit of work holds the lease
+        await redis.set(`${j.name}:key:item-1`, "another-attempt", "PX", 5000);
+
+        const points = await runWithTelemetry(j);
+
+        expect(handler.called).to.be.false;
+        expect(await redis.zcard(`${j.name}:retry`)).to.eq(1);
+        expectOnlyOutcome(points, j.name, "success");
+        for (const outcome of ["success", "failed", "retried"]) {
+          expect(points("job.items", { job_name: j.name, outcome })[0].value, outcome).to.eq(0);
+        }
       });
 
       it("should hold the lease of an item's key while its handler runs", async () => {
@@ -1372,6 +1489,20 @@ describe("JobRunner#start", () => {
           expect(handler.secondCall.args[1]).to.include({ attempt: 2 });
           expect(await redis.zcard(`${job.name}:retry`)).to.eq(0);
           expect((await itemsDone(job.name, "success")) - before).to.eq(1);
+        });
+      });
+
+      it("should log an item that fails for good once, through the runner's wrapper and the queue's", async () => {
+        await withRetriedItems(1, async ({ handler, tickPoll }) => {
+          const error = new Error("boom");
+          handler.onSecondCall().rejects(error);
+          const errorLog = sinon.spy(logger, "error");
+
+          await tickPoll();
+          await settle();
+
+          expect(handler.callCount).to.eq(2);
+          expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
         });
       });
 
