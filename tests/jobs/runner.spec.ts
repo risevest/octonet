@@ -165,7 +165,7 @@ describe("runJob", () => {
       schedule: "0 0 * * *",
       retries: 0,
       timeout: "10ms",
-      retry: { max_attempts: 1, backoff: [] },
+      retry: { max_attempts: 1, backoff: [], jitter: 0 },
       maxComputeTime: "1m",
       job: async () => {},
       ...overrides
@@ -226,7 +226,7 @@ describe("runJob", () => {
     // handler is told the attempts that will really run and not the unused policy
     it("should report the policy's max_attempts when retry is set without the legacy fields", async () => {
       const handler = sinon.fake.resolves(undefined);
-      const j = randomJob({ retry: { max_attempts: 5, backoff: ["1s"] }, job: handler });
+      const j = randomJob({ retry: { max_attempts: 5, backoff: ["1s"], jitter: 0 }, job: handler });
 
       await runJob(redis, faker.datatype.uuid(), j, logger);
 
@@ -275,7 +275,7 @@ describe("runJob", () => {
       // yearly, so a delay of seconds is always due before the next tick
       return randomJob({
         schedule: "0 0 1 1 *",
-        retry: { max_attempts: 3, backoff: ["10s", "1m"] },
+        retry: { max_attempts: 3, backoff: ["10s", "1m"], jitter: 0 },
         job: sinon.fake.rejects(new RetryError(new Error("provider down"))),
         ...overrides
       });
@@ -307,6 +307,20 @@ describe("runJob", () => {
       expect(await redis.pttl(`${j.name}:lock`)).to.be.within(1, 10_000);
     });
 
+    it("should schedule the retry after the delay spread by the jitter and held to max_delay", async () => {
+      const jittered = retryJob({ retry: { max_attempts: 3, backoff: ["10s"], jitter: 0.5 } });
+      const capped = retryJob({ retry: { max_attempts: 3, backoff: ["10s"], jitter: 0.5, max_delay: "6s" } });
+
+      const before = Date.now();
+      await runJob(redis, faker.datatype.uuid(), jittered, logger).catch(() => {});
+      await runJob(redis, faker.datatype.uuid(), capped, logger).catch(() => {});
+      const after = Date.now();
+
+      const dueOf = async (j: Job<number>) => Number(await redis.hget(`${j.name}:run-retry`, "due"));
+      expect(await dueOf(jittered)).to.be.within(before + 5_000, after + 15_000);
+      expect(await dueOf(capped)).to.be.within(before + 5_000, after + 6_000);
+    });
+
     describe("claiming", () => {
       const failure = (run: Promise<unknown>) =>
         run.then(
@@ -324,7 +338,7 @@ describe("runJob", () => {
 
       it("should let one of two replicas claim a due retry and run it as attempt 2 of the same tick", async () => {
         const handler = failsOnce();
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["300ms"] }, job: handler });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["300ms"], jitter: 0 }, job: handler });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         const scheduledAt = await redis.hget(`${j.name}:run-retry`, "scheduled_at");
 
@@ -356,7 +370,7 @@ describe("runJob", () => {
           const j = retryJob({
             schedule: "* * * * *",
             maxComputeTime: "1m",
-            retry: { max_attempts: 3, backoff: ["200ms"] },
+            retry: { max_attempts: 3, backoff: ["200ms"], jitter: 0 },
             job: handler
           });
           const clock = sinon.useFakeTimers({ now: failedAt, toFake: ["Date"] });
@@ -391,7 +405,7 @@ describe("runJob", () => {
 
       it("should not claim a retry that changed after its tick was read", async () => {
         const handler = failsOnce();
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: handler });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 }, job: handler });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         const tick = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
         await sleep(200);
@@ -411,7 +425,11 @@ describe("runJob", () => {
       it("should not claim a retry before it is due, even after the lock has expired", async () => {
         const handler = failsOnce();
         // the lock is shorter than the delay, so it expires well before the retry is due
-        const j = retryJob({ maxComputeTime: "300ms", retry: { max_attempts: 3, backoff: ["10s"] }, job: handler });
+        const j = retryJob({
+          maxComputeTime: "300ms",
+          retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 },
+          job: handler
+        });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         await sleep(400);
         expect(await redis.exists(`${j.name}:lock`)).to.eq(0);
@@ -425,7 +443,7 @@ describe("runJob", () => {
 
       it("should not claim a due retry while another run holds the lock", async () => {
         const handler = failsOnce();
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: handler });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 }, job: handler });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         await redis.set(`${j.name}:lock`, "another-run", "PX", 5000);
         await sleep(200);
@@ -456,7 +474,7 @@ describe("runJob", () => {
       }
 
       it("should log the attempt, the limit and the key on the finished line, retried at info", async () => {
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 }, job: failsOnce() });
         const infoLog = sinon.spy(logger, "log");
         const errorLog = sinon.spy(logger, "error");
 
@@ -493,7 +511,7 @@ describe("runJob", () => {
               (rest[rest.length - 1] as (s: unknown) => unknown)(span)
           })
         } as unknown as Parameters<typeof trace.setGlobalTracerProvider>[0]);
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 }, job: failsOnce() });
 
         try {
           await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
@@ -528,7 +546,7 @@ describe("runJob", () => {
           query: async () => [1],
           key: (n: number) => `item-${n}`,
           job: handler,
-          retry: { max_attempts: 3, backoff: ["10s"] }
+          retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 }
         });
 
         await runJob(redis, faker.datatype.uuid(), j, logger);
@@ -554,7 +572,7 @@ describe("runJob", () => {
           query: async () => [1, 2],
           key: (n: number) => `item-${n}`,
           job: handler,
-          retry: { max_attempts: 3, backoff: ["10s"] }
+          retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 }
         });
 
         const points = await runWithTelemetry(j);
@@ -572,7 +590,7 @@ describe("runJob", () => {
           query: async () => [1],
           key: (n: number) => `item-${n}`,
           job: handler,
-          retry: { max_attempts: 3, backoff: ["10s"] }
+          retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 }
         });
         // another copy of the same unit of work holds the lease
         await redis.set(`${j.name}:key:item-1`, "another-attempt", "PX", 5000);
@@ -616,7 +634,7 @@ describe("runJob", () => {
           query,
           key: (n: number) => `item-${n}`,
           job: failsOnce(),
-          retry: { max_attempts: 3, backoff: ["100ms"] }
+          retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 }
         });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         await sleep(200);
@@ -640,7 +658,7 @@ describe("runJob", () => {
           query,
           key: (n: number) => `item-${n}`,
           job: sinon.fake.resolves(undefined),
-          retry: { max_attempts: 3, backoff: ["100ms"] },
+          retry: { max_attempts: 3, backoff: ["100ms"], jitter: 0 },
           ...overrides
         });
       }
@@ -702,7 +720,7 @@ describe("runJob", () => {
 
       it("should record query_failed when the last attempt throws", async () => {
         const query = sinon.stub().rejects(new RetryError(new Error("oracle down")));
-        const j = queryJob(query, { retry: { max_attempts: 2, backoff: ["100ms"] } });
+        const j = queryJob(query, { retry: { max_attempts: 2, backoff: ["100ms"], jitter: 0 } });
         await failure(runJob(redis, faker.datatype.uuid(), j, logger));
         await sleep(200);
 
@@ -747,7 +765,7 @@ describe("runJob", () => {
 
     describe("attempts used up", () => {
       it("should record failed and schedule nothing when the last attempt throws RetryError", async () => {
-        const j = retryJob({ retry: { max_attempts: 2, backoff: ["100ms"] } });
+        const j = retryJob({ retry: { max_attempts: 2, backoff: ["100ms"], jitter: 0 } });
         await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
         await sleep(200);
 
@@ -778,7 +796,11 @@ describe("runJob", () => {
           throw new RetryError(new Error("provider down"));
         });
         handler.resolves(undefined);
-        const j = retryJob({ maxComputeTime: "500ms", retry: { max_attempts: 3, backoff: ["50ms"] }, job: handler });
+        const j = retryJob({
+          maxComputeTime: "500ms",
+          retry: { max_attempts: 3, backoff: ["50ms"], jitter: 0 },
+          job: handler
+        });
         const finished = sinon.spy(logger, "log");
 
         try {
@@ -816,7 +838,7 @@ describe("runJob", () => {
       });
 
       it("should leave a lock it no longer holds alone while still scheduling its own retry", async () => {
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["50ms"] } });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["50ms"], jitter: 0 } });
         // another holder takes the lock while this run is still the latest execution
         j.job = async () => {
           await redis.set(`${j.name}:lock`, "another-holder", "PX", 5000);
@@ -849,7 +871,7 @@ describe("runJob", () => {
         const handler = sinon.stub();
         handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
         handler.resolves(undefined);
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["200ms"] }, job: handler });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["200ms"], jitter: 0 }, job: handler });
         await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
         const firstTick = Number(await redis.hget(`${j.name}:run-retry`, "scheduled_at"));
         // the next tick finds the retry due but not claimed, and the lock expired
@@ -874,7 +896,7 @@ describe("runJob", () => {
         const handler = sinon.stub();
         handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
         handler.resolves(undefined);
-        const j = retryJob({ retry: { max_attempts: 3, backoff: ["10s"] }, job: handler });
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 }, job: handler });
         await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
         await redis.set(`${j.name}:lock`, "another-run", "PX", 5000);
         const { meter, reader } = testMeter();
@@ -894,8 +916,8 @@ describe("runJob", () => {
       const now = new Date("2026-03-10T12:00:30.000Z");
       const tick = new Date("2026-03-10T12:01:00.000Z");
 
-      async function runAt(backoff: string[]) {
-        const j = retryJob({ schedule: "* * * * *", retry: { max_attempts: 3, backoff } });
+      async function runAt(backoff: string[], jitter = 0) {
+        const j = retryJob({ schedule: "* * * * *", retry: { max_attempts: 3, backoff, jitter } });
         const { meter, reader } = testMeter();
         const telemetry = new JobTelemetry(redis, [j], logger, meter);
 
@@ -917,6 +939,30 @@ describe("runJob", () => {
         expect(error.message).to.eq("provider down");
         expectOnlyOutcome(points, j.name, "retried");
         expect(await redis.hget(`${j.name}:run-retry`, "due")).to.eq(String(tick.getTime() - 5000));
+      });
+
+      describe("with jitter", () => {
+        afterEach(() => sinon.restore());
+
+        it("should not fail a delay that fits because its draw would not, and hold the retry to the window", async () => {
+          // 25s fits the 25s before the cutoff, but its draw runs 20% over, to 30s
+          sinon.stub(Math, "random").returns(0.999);
+
+          const { j, points } = await runAt(["25s"], 0.2);
+
+          expectOnlyOutcome(points, j.name, "retried");
+          expect(await redis.hget(`${j.name}:run-retry`, "due")).to.eq(String(tick.getTime() - 5000));
+        });
+
+        it("should fail a delay that does not fit even when its draw would, so the outcome is not a coin toss", async () => {
+          // 26s does not fit, but its draw runs 20% under, to 20.8s
+          sinon.stub(Math, "random").returns(0);
+
+          const { j, points } = await runAt(["26s"], 0.2);
+
+          expectOnlyOutcome(points, j.name, "failed");
+          expect(await redis.hexists(`${j.name}:run-retry`, "due")).to.eq(0);
+        });
       });
 
       it("should record failed for a run that would not be due before the next tick", async () => {
@@ -1288,7 +1334,11 @@ describe("JobRunner#start", () => {
     it("should log a run whose attempts are used up as an error once", async () => {
       const error = new Error("provider down");
 
-      const { errorLog } = await tickThatThrows(new RetryError(error), "job", { max_attempts: 1, backoff: [] });
+      const { errorLog } = await tickThatThrows(new RetryError(error), "job", {
+        max_attempts: 1,
+        backoff: [],
+        jitter: 0
+      });
 
       expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
     });
@@ -1311,7 +1361,7 @@ describe("JobRunner#start", () => {
 
       it("should be logged when the attempts of a run are used up, on every run", async () => {
         const cause = new Error("shared cause");
-        const exhausted = { max_attempts: 1, backoff: [] };
+        const exhausted = { max_attempts: 1, backoff: [], jitter: 0 };
 
         const first = await tickThatThrows(new RetryError(cause), "job", exhausted);
         sinon.restore();
@@ -1355,7 +1405,7 @@ describe("JobRunner#start", () => {
       handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
       handler.resolves(undefined);
       job.job = handler;
-      job.retry = { max_attempts: 3, backoff: ["100ms"] };
+      job.retry = { max_attempts: 3, backoff: ["100ms"], jitter: 0 };
 
       const callbacks: (() => Promise<void>)[] = [];
       sinon.stub(cron, "schedule").callsFake((_expr: string, fn: any) => {
@@ -1453,7 +1503,7 @@ describe("JobRunner#start", () => {
         }
         handler.resolves(undefined);
         job.job = handler;
-        job.retry = { max_attempts: 3, backoff: ["100ms"] };
+        job.retry = { max_attempts: 3, backoff: ["100ms"], jitter: 0 };
         sinon.stub(cron, "schedule").returns({ stop: () => {} } as any);
         await redis.rpush(job.name, ...multiply(count, (): string => JSON.stringify(faker.datatype.number())));
         const clock = sinon.useFakeTimers({
@@ -1785,7 +1835,7 @@ describe("JobRunner#start", () => {
         query.resolves([]);
         job.job = items;
         job.query = query;
-        job.retry = { max_attempts: 3, backoff: ["100ms"] };
+        job.retry = { max_attempts: 3, backoff: ["100ms"], jitter: 0 };
 
         const callbacks: (() => Promise<void>)[] = [];
         sinon.stub(cron, "schedule").callsFake((_expr: string, fn: unknown) => {

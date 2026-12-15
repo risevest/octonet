@@ -288,7 +288,7 @@ describe("RedisQueue retrying from Redis", () => {
   let retryQueue: RedisQueue<number>;
 
   beforeAll(() => {
-    retryQueue = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["10s", "1m"] } });
+    retryQueue = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["10s", "1m"], jitter: 0 } });
   });
 
   it("should hand a RetryError item to the retry set, due after the first delay, and count it retried", async () => {
@@ -317,6 +317,29 @@ describe("RedisQueue retrying from Redis", () => {
     expect(Number(score)).to.be.within(before + 10_000, after + 10_000);
   });
 
+  it("should spread the retries of items that failed together, and hold them to max_delay", async () => {
+    const spread = new RedisQueue<number>(queueName, redis, {
+      retry: { max_attempts: 3, backoff: ["10s"], jitter: 0.5, max_delay: "12s" }
+    });
+    await spread.fill(Array.from({ length: 30 }, (_, i) => i));
+
+    const before = Date.now();
+    await spread.work(
+      async () => {
+        throw new RetryError();
+      },
+      undefined,
+      30
+    );
+    const after = Date.now();
+
+    const scores = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES")).map(([, score]) => Number(score));
+    expect(scores).to.have.length(30);
+    // 10s spread by 50% runs from 5s to 15s, and the 12s limit holds at the top
+    scores.forEach(score => expect(score).to.be.within(before + 5_000, after + 12_000));
+    expect(new Set(scores).size).to.be.greaterThan(10);
+  });
+
   it("should leave an item that throws a plain error in dead-letter and count it failed", async () => {
     await retryQueue.fill([7]);
     const counts = { success: 0, failed: 0, retried: 0 };
@@ -339,7 +362,9 @@ describe("RedisQueue retrying from Redis", () => {
     // the spacing and key order would change if anything decoded and encoded the item again
     const original = '{"b": 1,  "a":[1,2], "when":"2026-12-01T00:00:00.000Z"}';
     await redis.rpush(queueName, original);
-    const exhausting = new RedisQueue<unknown>(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+    const exhausting = new RedisQueue<unknown>(queueName, redis, {
+      retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 }
+    });
 
     const attempts: number[] = [];
     const counts = { success: 0, failed: 0, retried: 0 };
@@ -370,7 +395,7 @@ describe("RedisQueue retrying from Redis", () => {
   });
 
   describe("workDue", () => {
-    const policy = (delay: string) => ({ retry: { max_attempts: 3, backoff: [delay] } });
+    const policy = (delay: string) => ({ retry: { max_attempts: 3, backoff: [delay], jitter: 0 } });
 
     // work() fails every item with a RetryError, which hands it to the retry set due after `delay`
     async function scheduleRetries(items: number[], delay: string, on: Redis = redis) {
@@ -442,7 +467,7 @@ describe("RedisQueue retry failure paths", () => {
   let retrying: RedisQueue<number>;
 
   beforeAll(() => {
-    retrying = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"] } });
+    retrying = new RedisQueue(queueName, redis, { retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 } });
   });
 
   afterEach(() => sinon.restore());
@@ -563,7 +588,7 @@ describe("RedisQueue per-key lease", () => {
 
   beforeAll(() => {
     leasing = new RedisQueue(queueName, redis, {
-      retry: { max_attempts: 3, backoff: ["1ms"] },
+      retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 },
       key: n => `item-${n}`,
       lease: "30s"
     });
@@ -624,8 +649,8 @@ describe("RedisQueue per-key lease", () => {
   describe("when another copy holds the lease", () => {
     const deadLetter = `${queueName}:dead-letter`;
     const retrySet = `${queueName}:retry`;
-    const policy = (max_attempts: number, backoff: string[]) => ({
-      retry: { max_attempts, backoff },
+    const policy = (max_attempts: number, backoff: string[], spread: { jitter?: number; max_delay?: string } = {}) => ({
+      retry: { max_attempts, backoff, jitter: 0, ...spread },
       key: (n: number) => `item-${n}`,
       lease: "30s"
     });
@@ -640,6 +665,40 @@ describe("RedisQueue per-key lease", () => {
         await sleep(10);
       }
     }
+
+    const deferrals: [string, string[], { jitter: number; max_delay?: string }, number, number][] = [
+      // 10s spread by 50% is 5s to 15s, so the 2s limit is what the deferral waits
+      ["held to max_delay", ["10s"], { jitter: 0.5, max_delay: "2s" }, 2000, 2000],
+      // 10ms spread by 50% is 5ms to 15ms, so the second's floor is what the deferral waits
+      ["floored at a second", ["10ms"], { jitter: 0.5 }, 1000, 1000]
+    ];
+
+    deferrals.forEach(([name, backoff, spread, min, max]) => {
+      it(`should defer a copy for a delay that is ${name}`, async () => {
+        const deferring = new RedisQueue<number>(queueName, redis, policy(3, backoff, spread));
+        await deferring.fill([7, 7]);
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => (release = resolve));
+
+        const before = Date.now();
+        const working = deferring.work(
+          async () => {
+            await gate;
+          },
+          undefined,
+          2,
+          noCounts()
+        );
+        await until(async () => (await redis.zcard(retrySet)) === 1);
+        const after = Date.now();
+
+        const [[, score]] = chunk(await redis.zrange(retrySet, 0, -1, "WITHSCORES"));
+        expect(Number(score)).to.be.within(before + min, after + max);
+
+        release();
+        await working;
+      });
+    });
 
     it("should defer the second copy of a key while the first runs, and run it after the lease is released", async () => {
       const queue1s = new RedisQueue<number>(queueName, redis, policy(3, ["1s"]));
@@ -756,7 +815,7 @@ describe("RedisQueue per-key lease", () => {
   describe("when the lease expires while the handler runs", () => {
     const shortLease = () =>
       new RedisQueue<number>(queueName, redis, {
-        retry: { max_attempts: 3, backoff: ["1ms"] },
+        retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 },
         key: n => `item-${n}`,
         lease: "100ms"
       });
@@ -871,7 +930,7 @@ describe("RedisQueue per-key lease", () => {
       for (const key of [undefined, null, "", {}, 7]) {
         await redis.flushdb();
         const unnamed = new RedisQueue<number>(queueName, redis, {
-          retry: { max_attempts: 3, backoff: ["1ms"] },
+          retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 },
           key: (() => key) as any,
           lease: "30s"
         });
@@ -890,7 +949,7 @@ describe("RedisQueue per-key lease", () => {
 
     it("should count an item failed, without running it, when its key cannot be worked out", async () => {
       const unkeyable = new RedisQueue<number>(queueName, redis, {
-        retry: { max_attempts: 3, backoff: ["1ms"] },
+        retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 },
         key: () => {
           throw new Error("cannot name this item");
         },
@@ -939,7 +998,7 @@ describe("RedisQueue per-key lease", () => {
 
     it("should take no lease and defer nothing when the retry form is given no key", async () => {
       const keyless = new RedisQueue<number>(queueName, redis, {
-        retry: { max_attempts: 3, backoff: ["1ms"] },
+        retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 },
         lease: "30s"
       });
 
@@ -995,7 +1054,7 @@ describe("RedisQueue logging of item attempts", () => {
 
   const policy = (maxAttempts: number) =>
     new RedisQueue<number>(name, redis, {
-      retry: { max_attempts: maxAttempts, backoff: ["10ms"] },
+      retry: { max_attempts: maxAttempts, backoff: ["10ms"], jitter: 0 },
       key: n => `item-${n}`
     });
   const records = (level: number) => buffer.records.filter((r: { level: number }) => r.level === level);
@@ -1058,7 +1117,7 @@ describe("RedisQueue logging of item attempts", () => {
   });
 
   it("should name an item by its id in the logs when the queue has no key", async () => {
-    const keyless = new RedisQueue<number>(name, redis, { retry: { max_attempts: 2, backoff: ["10ms"] } });
+    const keyless = new RedisQueue<number>(name, redis, { retry: { max_attempts: 2, backoff: ["10ms"], jitter: 0 } });
     await keyless.fill([1]);
     const handler = async () => {
       throw new RetryError(new Error("provider down"));

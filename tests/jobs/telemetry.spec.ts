@@ -29,7 +29,7 @@ function randomJob(query = false): Job<number> {
     schedule: `${minute} ${hour} * * *`,
     retries: 0,
     timeout: "10ms",
-    retry: { max_attempts: 1, backoff: [] },
+    retry: { max_attempts: 1, backoff: [], jitter: 0 },
     maxComputeTime: `${faker.datatype.number({ min: 1, max: 120 })}m`,
     job: async () => {},
     query: query ? async () => [] : undefined
@@ -453,7 +453,7 @@ describe("JobTelemetry", () => {
       ...randomJob(),
       schedule: "* * * * *",
       maxComputeTime: "30m",
-      retry: { max_attempts: maxAttempts, backoff: ["10s"] }
+      retry: { max_attempts: maxAttempts, backoff: ["10s"], jitter: 0 }
     });
 
     async function nextDue(j: Job<number>, retryDue?: number) {
@@ -863,7 +863,7 @@ describe("JobTelemetry", () => {
   describe("retry gauges", () => {
     const retryJob = (query = false, maxAttempts = 4): Job<number> => ({
       ...randomJob(query),
-      retry: { max_attempts: maxAttempts, backoff: ["1s"] }
+      retry: { max_attempts: maxAttempts, backoff: ["1s"], jitter: 0 }
     });
 
     async function gauges(jobs: Job<number>[]) {
