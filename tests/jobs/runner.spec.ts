@@ -1113,6 +1113,65 @@ describe("runJob", () => {
     expectOnlyOutcome(points, j.name, "query_failed");
   });
 
+  describe("when the query returns nothing to iterate", () => {
+    [undefined, null].forEach(value => {
+      it(`records query_failed with an error that names the job and what to return, for ${value}`, async () => {
+        const job = sinon.spy();
+        const j = randomJob({ job: async n => job(n), query: async () => value as any });
+
+        const { error, points } = await runWithTelemetry(j);
+
+        expect(error.message).to.include(j.name).and.to.include(`returned ${value}`).and.to.include("Return []");
+        expect(job.called).to.be.false;
+        expect(await redis.llen(j.name)).to.eq(0);
+        expectOnlyOutcome(points, j.name, "query_failed");
+      });
+    });
+
+    const wrongTypes: [string, unknown, string][] = [
+      ["an object", { rows: [] }, "an object"],
+      ["an object with no prototype", Object.create(null), "an object"],
+      ["a symbol", Symbol("rows"), "a symbol"],
+      ["a string", "rows", "a string"]
+    ];
+
+    wrongTypes.forEach(([name, value, described]) => {
+      it(`describes ${name} by its type and does not print it, so the message always reads the same`, async () => {
+        const job = sinon.spy();
+        const j = randomJob({ job: async n => job(n), query: async () => value as any });
+
+        const { error, points } = await runWithTelemetry(j);
+
+        expect(error.message).to.include(j.name).and.to.include(`returned ${described},`).and.to.include("Return []");
+        expect(job.called).to.be.false;
+        expectOnlyOutcome(points, j.name, "query_failed");
+      });
+    });
+
+    it("does not retry it, since returning nothing is a bug in the query and not a temporary failure", async () => {
+      const j = randomJob({
+        schedule: "0 0 1 1 *",
+        retry: { max_attempts: 3, backoff: ["10s"], jitter: 0 },
+        query: async () => undefined as any
+      });
+
+      const { error, points } = await runWithTelemetry(j);
+
+      expect(error.message).to.include(j.name);
+      expectOnlyOutcome(points, j.name, "query_failed");
+      expect(await redis.hexists(`${j.name}:run-retry`, "due")).to.eq(0);
+    });
+
+    it("still runs a query that returns an empty list", async () => {
+      const j = randomJob({ query: async () => [] });
+
+      const { error, points } = await runWithTelemetry(j);
+
+      expect(error).to.be.null;
+      expectOnlyOutcome(points, j.name, "success");
+    });
+  });
+
   it("works the queued items and records partial when the query throws partway", async () => {
     const message = faker.lorem.sentence();
     const pages = multiply(faker.datatype.number({ min: 1, max: 4 }), randomItems);
