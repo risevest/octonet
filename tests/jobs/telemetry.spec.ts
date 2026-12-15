@@ -446,6 +446,122 @@ describe("JobTelemetry", () => {
     );
   });
 
+  describe("the next run when a run retry is pending", () => {
+    // an every-minute job that started at 12:00:10, with a lock that lasts half an hour
+    const start = new Date("2026-03-10T12:00:10.000Z").getTime();
+    const job = (max_attempts: number): Job<number> => ({
+      ...randomJob(),
+      schedule: "* * * * *",
+      maxComputeTime: "30m",
+      retry: { max_attempts, backoff: ["10s"] }
+    });
+
+    async function nextDue(j: Job<number>, retryDue?: number) {
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+      await telemetry.recordStart(j.name, start);
+      if (retryDue !== undefined) {
+        await redis.hset(`${j.name}:run-retry`, "execution", "x", "attempt", 2, "due", retryDue, "scheduled_at", start);
+      }
+      const points = await collect(reader);
+      telemetry.close();
+      return points("job.next_due_after_start.timestamp", { job_name: j.name })[0].value * 1000;
+    }
+
+    it("is worked out from the retry's due time when that is before the lock would expire", async () => {
+      // the lock was cut to the retry's delay, so the next minute can start a run
+      expect(await nextDue(job(4), start + 10_000)).to.eq(new Date("2026-03-10T12:01:00.000Z").getTime());
+    });
+
+    it("is still worked out from the lock expiry when the retry is due after it", async () => {
+      // the lock lasts to 12:30:10, so the next run is at 12:31:00
+      expect(await nextDue(job(4), start + 45 * 60_000)).to.eq(new Date("2026-03-10T12:31:00.000Z").getTime());
+    });
+
+    it("is worked out from the lock expiry when no retry is pending", async () => {
+      expect(await nextDue(job(4))).to.eq(new Date("2026-03-10T12:31:00.000Z").getTime());
+    });
+
+    it("allows a run to start exactly when the cut lock expires", async () => {
+      expect(await nextDue(job(4), new Date("2026-03-10T12:01:00.000Z").getTime())).to.eq(
+        new Date("2026-03-10T12:01:00.000Z").getTime()
+      );
+    });
+
+    it("falls back to the lock expiry when the retry's due time cannot be read", async () => {
+      const j = job(4);
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+      await telemetry.recordStart(j.name, start);
+      // reading a hash field from a string fails for that reply only
+      await redis.set(`${j.name}:run-retry`, "not a hash");
+      const errorLog = sinon.spy(logger, "error");
+
+      const points = await collect(reader);
+
+      errorLog.restore();
+      telemetry.close();
+      expect(errorLog.called).to.be.true;
+      expect(points("job.next_due_after_start.timestamp", { job_name: j.name })[0].value * 1000).to.eq(
+        new Date("2026-03-10T12:31:00.000Z").getTime()
+      );
+    });
+
+    it("ignores a retry record for a job that does not retry", async () => {
+      expect(await nextDue(job(1), start + 10_000)).to.eq(new Date("2026-03-10T12:31:00.000Z").getTime());
+    });
+  });
+
+  describe("a run retry that the next scheduled run superseded", () => {
+    const runs = (points: Awaited<ReturnType<typeof collect>>, name: string) =>
+      Object.fromEntries(
+        RUN_OUTCOMES.map(outcome => [outcome, points("job.runs", { job_name: name, outcome })[0].value])
+      );
+
+    it("counts one failed run, since it should have run before that tick", async () => {
+      const j = randomJob();
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+      await telemetry.recordSuperseded(j.name);
+
+      const counted = runs(await collect(reader), j.name);
+      expect(counted).to.deep.eq({ success: 0, failed: 1, query_failed: 0, partial: 0, abandoned: 0, retried: 0 });
+      telemetry.close();
+    });
+
+    it("counts each superseded retry, next to the retried run it follows", async () => {
+      const j = randomJob();
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+      const startedAt = faker.date.recent(1).getTime();
+
+      // the run that failed with a retry scheduled, then two ticks that superseded retries
+      await telemetry.recordStart(j.name, startedAt);
+      await telemetry.recordEnd(j.name, startedAt, "retried", 1);
+      await telemetry.recordSuperseded(j.name);
+      await telemetry.recordSuperseded(j.name);
+
+      const counted = runs(await collect(reader), j.name);
+      expect(counted).to.include({ retried: 1, failed: 2, success: 0 });
+      telemetry.close();
+    });
+
+    it("leaves the run times and durations alone, since the retry never ran", async () => {
+      const j = randomJob();
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [j], logger, meter);
+
+      await telemetry.recordSuperseded(j.name);
+
+      expect(await redis.dbsize()).to.eq(0);
+      const points = await collect(reader);
+      expect(points<any>("job.duration", { job_name: j.name })).to.have.length(0);
+      expect(points("job.last_success.timestamp", { job_name: j.name })).to.have.length(0);
+      telemetry.close();
+    });
+  });
+
   it("stops reporting gauges once closed", async () => {
     const j = randomJob();
     const { meter, reader } = testMeter();
@@ -493,6 +609,73 @@ describe("JobTelemetry", () => {
     );
     expect(points("job.last_run.items", { job_name: simple.name })).to.have.length(0);
     replicas.forEach(t => t.close());
+  });
+
+  it("starts the retried item counter at 0 and counts the items handed to the retry set", async () => {
+    const simple = randomJob();
+    const query = randomJob(true);
+    const { meter, reader } = testMeter();
+    const telemetry = new JobTelemetry(redis, [simple, query], logger, meter);
+    const retried = (points: Awaited<ReturnType<typeof collect>>, name: string) =>
+      points("job.items", { job_name: name, outcome: "retried" })[0]?.value;
+
+    expect(retried(await collect(reader), query.name)).to.eq(0);
+    expect(retried(await collect(reader), simple.name)).to.be.undefined;
+
+    await telemetry.recordItems(query.name, { success: 1, failed: 2, retried: 3 });
+    await telemetry.recordItems(query.name, { success: 0, failed: 0, retried: 4 });
+
+    const points = await collect(reader);
+    expect(retried(points, query.name)).to.eq(7);
+    expect(points("job.items", { job_name: query.name, outcome: "success" })[0].value).to.eq(1);
+    expect(points("job.items", { job_name: query.name, outcome: "failed" })[0].value).to.eq(2);
+    telemetry.close();
+  });
+
+  it("reports the last run's retried items from every replica, reset when a run starts", async () => {
+    const simple = randomJob();
+    const query = randomJob(true);
+    const { meter, reader } = testMeter();
+    const replicas = [
+      new JobTelemetry(redis, [simple, query], logger, meter),
+      new JobTelemetry(redis, [query], logger)
+    ];
+    const retried = async () =>
+      (await collect(reader))("job.last_run.items", { job_name: query.name, outcome: "retried" })[0]?.value;
+    const firstStart = faker.date.recent(2).getTime();
+
+    await replicas[0].recordStart(query.name, firstStart);
+    await replicas[0].recordItems(query.name, { success: 1, failed: 0, retried: 2 }, firstStart);
+    await replicas[1].recordItems(query.name, { success: 0, failed: 1, retried: 5 }, firstStart);
+    expect(await retried()).to.eq(7);
+
+    // a new run resets its totals
+    const secondStart = firstStart + ms(query.maxComputeTime) + 1;
+    await replicas[0].recordStart(query.name, secondStart);
+    await replicas[1].recordItems(query.name, { success: 0, failed: 0, retried: 1 }, secondStart);
+    expect(await retried()).to.eq(1);
+
+    const points = await collect(reader);
+    expect(points("job.last_run.items", { job_name: simple.name })).to.have.length(0);
+    replicas.forEach(t => t.close());
+  });
+
+  it("starts a run's retried item totals when its start write was lost", async () => {
+    const query = randomJob(true);
+    const { meter, reader } = testMeter();
+    const telemetry = new JobTelemetry(redis, [query], logger, meter);
+    const retried = async () =>
+      (await collect(reader))("job.last_run.items", { job_name: query.name, outcome: "retried" })[0]?.value;
+    const firstStart = faker.date.recent(2).getTime();
+    await telemetry.recordStart(query.name, firstStart);
+    await telemetry.recordItems(query.name, { success: 0, failed: 0, retried: 7 }, firstStart);
+
+    // the next run's start was never written, so its first items start its totals
+    const secondStart = firstStart + ms(query.maxComputeTime) + 1;
+    await telemetry.recordItems(query.name, { success: 0, failed: 0, retried: 2 }, secondStart);
+
+    expect(await retried()).to.eq(2);
+    telemetry.close();
   });
 
   it("keeps a replaced run's late items out of the newer run's totals", async () => {
@@ -675,6 +858,125 @@ describe("JobTelemetry", () => {
     const points = await collect(reader);
     expect(points("job.run_durations.count", { job_name: j.name })[0].value).to.eq(1);
     expect(points("job.run_durations.sum", { job_name: j.name })[0].value).to.eq(duration);
+  });
+
+  describe("retry gauges", () => {
+    const retryJob = (query = false, max_attempts = 4): Job<number> => ({
+      ...randomJob(query),
+      retry: { max_attempts, backoff: ["1s"] }
+    });
+
+    async function gauges(jobs: Job<number>[]) {
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, jobs, logger, meter);
+      const points = await collect(reader);
+      telemetry.close();
+      return {
+        items: (j: Job<number>) => points("job.retry.items", { job_name: j.name })[0]?.value,
+        oldest: (j: Job<number>) => points("job.retry.oldest_due.timestamp", { job_name: j.name })[0]?.value,
+        limit: (j: Job<number>) => points("job.retry.max_attempts", { job_name: j.name })[0]?.value
+      };
+    }
+
+    const dueAt = () => faker.date.soon(1).getTime();
+
+    it("reports how many items wait to be retried and the due time of the oldest retry", async () => {
+      const j = retryJob(true);
+      const [first, second, third] = [dueAt(), dueAt(), dueAt()].sort((a, b) => a - b);
+      await redis.zadd(`${j.name}:retry`, second, "b", third, "c", first, "a");
+
+      const g = await gauges([j]);
+
+      expect(g.items(j)).to.eq(3);
+      expect(g.oldest(j)).to.eq(first / 1000);
+    });
+
+    it("takes the earliest of the oldest item and the pending run retry", async () => {
+      const j = retryJob(true);
+      const item = dueAt();
+      await redis.zadd(`${j.name}:retry`, item, "a");
+
+      await redis.hset(`${j.name}:run-retry`, "execution", "x", "attempt", 2, "due", item - 5000, "scheduled_at", 1);
+      expect((await gauges([j])).oldest(j)).to.eq((item - 5000) / 1000);
+
+      await redis.hset(`${j.name}:run-retry`, "due", item + 5000);
+      expect((await gauges([j])).oldest(j)).to.eq(item / 1000);
+    });
+
+    it("reports the run retry of a job without a query", async () => {
+      const j = retryJob();
+      const due = dueAt();
+      await redis.hset(`${j.name}:run-retry`, "execution", "x", "attempt", 2, "due", due, "scheduled_at", 1);
+
+      const g = await gauges([j]);
+
+      expect(g.items(j)).to.eq(0);
+      expect(g.oldest(j)).to.eq(due / 1000);
+    });
+
+    it("reports zero when nothing is pending, also for a run whose retry was claimed", async () => {
+      const j = retryJob(true);
+      await redis.hset(`${j.name}:run-retry`, "execution", "x");
+
+      const g = await gauges([j]);
+
+      expect(g.items(j)).to.eq(0);
+      expect(g.oldest(j)).to.eq(0);
+    });
+
+    it("reports the job's attempt limit, 1 when retries are off, and no pending retries for those", async () => {
+      const on = retryJob(true, 4);
+      const off = randomJob(true);
+
+      const g = await gauges([on, off]);
+
+      expect(g.limit(on)).to.eq(4);
+      expect(g.limit(off)).to.eq(1);
+      expect(g.items(off)).to.be.undefined;
+      expect(g.oldest(off)).to.be.undefined;
+    });
+
+    it("reads each job's own replies when jobs that retry and jobs that do not are mixed", async () => {
+      const [first, second, third] = [randomJob(true), retryJob(true), randomJob(true)];
+      await redis.hset(`${first.name}:dead-letter`, "a", "x");
+      await redis.hset(`${second.name}:dead-letter`, "a", "x", "b", "y");
+      await redis.hset(`${third.name}:dead-letter`, "a", "x", "b", "y", "c", "z");
+      await redis.zadd(`${second.name}:retry`, dueAt(), "a", dueAt(), "b", dueAt(), "c", dueAt(), "d");
+      const { meter, reader } = testMeter();
+      const telemetry = new JobTelemetry(redis, [first, second, third], logger, meter);
+
+      const points = await collect(reader);
+
+      const dead = (j: Job<number>) => points("job.dead_letter.items", { job_name: j.name })[0].value;
+      expect([dead(first), dead(second), dead(third)]).to.deep.eq([1, 2, 3]);
+      expect(points("job.retry.items", { job_name: second.name })[0].value).to.eq(4);
+      telemetry.close();
+    });
+
+    it("costs five Redis replies for a job that retries and two for any other", async () => {
+      const sizes: number[] = [];
+      const pipeline = redis.pipeline.bind(redis);
+      sinon.stub(redis, "pipeline").callsFake((() => {
+        const p = pipeline();
+        const exec = p.exec.bind(p);
+        p.exec = async () => {
+          const replies = await exec();
+          sizes.push(replies?.length ?? 0);
+          return replies;
+        };
+        return p;
+      }) as unknown as typeof redis.pipeline);
+
+      try {
+        await gauges([retryJob(true)]);
+        await gauges([randomJob(true)]);
+        await gauges([retryJob(), randomJob(), retryJob(true)]);
+      } finally {
+        sinon.restore();
+      }
+
+      expect(sizes).to.deep.eq([5, 2, 5 + 2 + 5]);
+    });
   });
 
   it("reports dead-letter items for query jobs only", async () => {

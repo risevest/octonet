@@ -5,8 +5,10 @@ import { expect, use } from "chai";
 import Redis from "ioredis";
 import { faker } from "@faker-js/faker";
 import sinon from "sinon";
+import Bunyan from "bunyan";
+import { Logger, defaultSerializers } from "../../src";
 import { RedisQueue } from "../../src/jobs/queue";
-import { RetryError } from "../../src/retry";
+import { RetryError, markLogged } from "../../src/retry";
 import { sleep } from "../helpers";
 import chaiAsPromised from "chai-as-promised";
 
@@ -983,3 +985,98 @@ function chunk(withScores: string[]): [string, string][] {
   }
   return pairs;
 }
+
+describe("RedisQueue logging of item attempts", () => {
+  const buffer = new Bunyan.RingBuffer({ limit: 100 });
+  const logger = new Logger({ name: "queue.logs", buffer, serializers: defaultSerializers() });
+  const INFO = 30;
+  const ERROR = 50;
+  const name = "logged_items";
+
+  const policy = (max_attempts: number) =>
+    new RedisQueue<number>(name, redis, {
+      retry: { max_attempts, backoff: ["10ms"] },
+      key: n => `item-${n}`
+    });
+  const records = (level: number) => buffer.records.filter((r: { level: number }) => r.level === level);
+  const failures = () => records(ERROR);
+  const retries = () => records(INFO).filter((r: { outcome?: string }) => r.outcome === "retried");
+
+  afterEach(() => {
+    buffer.records = [];
+  });
+
+  it("should log an attempt that asks for a retry at info, with the fields to find it by", async () => {
+    const queue = policy(3);
+    await queue.fill([1]);
+
+    await queue.work(async () => {
+      throw new RetryError(new Error("provider down"));
+    }, logger);
+
+    expect(failures()).to.have.length(0);
+    expect(retries()).to.have.length(1);
+    expect(retries()[0]).to.include({
+      outcome: "retried",
+      key: "item-1",
+      attempt: 1,
+      max_attempts: 3,
+      error: "provider down"
+    });
+  });
+
+  it("should log the last attempt's RetryError as the failure, once, at error", async () => {
+    const queue = policy(2);
+    await queue.fill([1]);
+    const handler = async () => {
+      throw new RetryError(new Error("provider down"));
+    };
+
+    await queue.work(handler, logger);
+    await sleep(50);
+    await queue.workDue(handler, logger);
+
+    expect(retries()).to.have.length(1);
+    expect(failures()).to.have.length(1);
+    expect(failures()[0].err.message).to.eq("provider down");
+    expect(failures()[0]).to.include({ key: "item-1", attempt: 2, max_attempts: 2 });
+  });
+
+  it("should log an error that is not a retry once, at error", async () => {
+    const queue = policy(3);
+    await queue.fill([1]);
+
+    await queue.work(async () => {
+      throw new Error("boom");
+    }, logger);
+
+    expect(retries()).to.have.length(0);
+    expect(failures()).to.have.length(1);
+    expect(failures()[0].err.message).to.eq("boom");
+    expect(failures()[0]).to.include({ key: "item-1", attempt: 1, max_attempts: 3 });
+  });
+
+  it("should not log a failure again that the handler's wrapper has logged", async () => {
+    const queue = policy(3);
+    await queue.fill([1]);
+
+    await queue.work(async () => {
+      const error = new Error("boom");
+      markLogged(error);
+      throw error;
+    }, logger);
+
+    expect(failures()).to.have.length(0);
+  });
+
+  it("should keep logging every failed attempt of a queue that retries in-process", async () => {
+    const legacy = new RedisQueue<number>(name, redis, 1, "10ms");
+    await legacy.fill([1]);
+
+    await legacy.work(async () => {
+      throw new Error("boom");
+    }, logger);
+
+    expect(failures().length).to.be.greaterThan(0);
+  });
+});
