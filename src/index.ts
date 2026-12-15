@@ -6,7 +6,7 @@ export * as jwt from "./http/jwt";
 export * from "./http/wrapper";
 export { cron, daily, hourly, job, monthly, query, weekly } from "./jobs/decorators";
 export { RedisQueue } from "./jobs/queue";
-export { JobRunner } from "./jobs/runner";
+export { JobRunner, StartOptions } from "./jobs/runner";
 export * from "./logging/logger";
 export * from "./logging/serializers";
 export * from "./mq";
