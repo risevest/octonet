@@ -440,6 +440,7 @@ export class RedisQueue<T> {
           log?.logger.log("item will be retried", {
             outcome: "retried",
             key: log.key,
+            item_id: field,
             attempt,
             max_attempts: this.policy.max_attempts,
             error: err.message
@@ -453,8 +454,10 @@ export class RedisQueue<T> {
       if (this.policy && log && !takeLogged(err)) {
         log.logger.error(err instanceof Error ? err : new Error(String(err)), {
           key: log.key,
+          item_id: field,
           attempt,
-          max_attempts: this.policy.max_attempts
+          max_attempts: this.policy.max_attempts,
+          data: JSON.parse(data, dateReviver)
         });
       }
       return;
@@ -502,5 +505,7 @@ function wrapHandler(queue: string, logger: Logger, handler: Function, logFailur
 
 interface AttemptLog {
   logger: Logger;
+  // what the item's key function named it, when the queue has one. A queue without a key
+  // logs items by their id too, which every attempt of an item shares
   key?: string;
 }
