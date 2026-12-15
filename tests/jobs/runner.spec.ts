@@ -439,6 +439,78 @@ describe("runJob", () => {
       });
     });
 
+    describe("the items of a job that retries", () => {
+      const failure = (run: Promise<unknown>) =>
+        run.then(
+          () => null,
+          err => err
+        );
+
+      // fails its first attempt with RetryError, then succeeds
+      function failsOnce() {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        return handler;
+      }
+
+      it("should move an item that asks for a retry to the retry set", async () => {
+        const handler = failsOnce();
+        const j = retryJob({
+          query: async () => [1],
+          key: (n: number) => `item-${n}`,
+          job: handler,
+          retry: { max_attempts: 3, backoff: ["10s"] }
+        });
+
+        await runJob(redis, faker.datatype.uuid(), j, logger);
+
+        expect(handler.callCount).to.eq(1);
+        expect(await redis.zcard(`${j.name}:retry`)).to.eq(1);
+        expect(await redis.hlen(`${j.name}:dead-letter`)).to.eq(0);
+      });
+
+      it("should hold the lease of an item's key while its handler runs", async () => {
+        let during: string | null = null;
+        let remaining = 0;
+        const j = retryJob({
+          query: async () => [1],
+          key: (n: number) => `item-${n}`,
+          maxComputeTime: "1m",
+          job: async () => {
+            during = await redis.get(`${j.name}:key:item-1`);
+            remaining = await redis.pttl(`${j.name}:key:item-1`);
+          }
+        });
+
+        await runJob(redis, faker.datatype.uuid(), j, logger);
+
+        expect(during).to.be.a("string");
+        // for the job's compute time, not the queue's default hour
+        expect(remaining).to.be.within(50_000, 60_000);
+        expect(await redis.exists(`${j.name}:key:item-1`)).to.eq(0);
+      });
+
+      it("should do the same for a claimed run retry", async () => {
+        const query = sinon.stub();
+        query.onFirstCall().rejects(new RetryError(new Error("oracle down")));
+        query.resolves([1]);
+        const j = retryJob({
+          query,
+          key: (n: number) => `item-${n}`,
+          job: failsOnce(),
+          retry: { max_attempts: 3, backoff: ["100ms"] }
+        });
+        await failure(runJob(redis, faker.datatype.uuid(), j, logger));
+        await sleep(200);
+
+        expect(await claimRunRetry(redis, faker.datatype.uuid(), j, logger)).to.be.true;
+
+        expect(await redis.zcard(`${j.name}:retry`)).to.eq(1);
+        expect(await redis.hlen(`${j.name}:dead-letter`)).to.eq(0);
+      });
+    });
+
     describe("a query that throws RetryError", () => {
       const failure = (run: Promise<unknown>) =>
         run.then(
@@ -1151,6 +1223,544 @@ describe("JobRunner#start", () => {
       expect(errorLog.calledWith(error)).to.be.false;
       const finished = infoLog.getCalls().filter(c => c.args[0] === "job finished");
       expect(finished.map(c => (c.args[1] as any).outcome)).to.deep.eq(["retried"]);
+    });
+  });
+
+  describe("the retry poll", () => {
+    // the shared runner's job that retries from Redis: it fails once with RetryError, so a run
+    // retry is pending after its first tick, and then succeeds
+    async function withPendingRetry(
+      f: (poll: { handler: sinon.SinonStub; job: Job<any>; tickPoll: () => Promise<void> }) => Promise<void>
+    ) {
+      const job = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.override`);
+      const original = { job: job.job, retry: job.retry };
+      const handler = sinon.stub();
+      handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+      handler.resolves(undefined);
+      job.job = handler;
+      job.retry = { max_attempts: 3, backoff: ["100ms"] };
+
+      const callbacks: (() => Promise<void>)[] = [];
+      sinon.stub(cron, "schedule").callsFake((_expr: string, fn: any) => {
+        callbacks.push(fn);
+        return { stop: () => {} } as any;
+      });
+      const clock = sinon.useFakeTimers({
+        now: new Date("2026-03-10T12:00:30.000Z"),
+        toFake: ["setInterval", "clearInterval", "Date"]
+      });
+      try {
+        await runner.start(redis, logger);
+        await callbacks[(runner as any).jobs.indexOf(job)]().catch(() => {});
+        // the lock, shortened to the delay, runs out in real time
+        await sleep(200);
+        expect(handler.callCount).to.eq(1);
+
+        await f({
+          handler,
+          job,
+          tickPoll: async () => {
+            clock.tick(5000);
+          }
+        });
+      } finally {
+        clock.restore();
+        job.job = original.job;
+        job.retry = original.retry;
+      }
+    }
+
+    const settle = () => sleep(300);
+
+    it("should claim a due run retry every five seconds and run it as the next attempt", async () => {
+      await withPendingRetry(async ({ handler, job, tickPoll }) => {
+        const scheduledAt = Number(await redis.hget(`${job.name}:run-retry`, "scheduled_at"));
+
+        await tickPoll();
+        await settle();
+
+        expect(handler.callCount).to.eq(2);
+        const info = handler.secondCall.args[1];
+        expect(info).to.include({ attempt: 2, max_attempts: 3 });
+        expect(info.scheduled_at.getTime()).to.eq(scheduledAt);
+      });
+    });
+
+    it("should poll each job that retries once per tick, even after starting again", async () => {
+      await withPendingRetry(async ({ job, tickPoll }) => {
+        await runner.start(redis, logger);
+        const hget = sinon.spy(redis, "hget");
+
+        await tickPoll();
+        await settle();
+
+        const polled = hget.getCalls().map(c => c.args[0]);
+        expect(polled.filter(key => key === `${job.name}:run-retry`)).to.have.length(1);
+        // retries are off for this job
+        expect(polled).to.not.include(`${GROUP_NAME}.plain:run-retry`);
+      });
+    });
+
+    it("should work items left from an earlier start through the retry set", async () => {
+      const job = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.data`);
+      const original = job.job;
+      job.job = sinon.stub().rejects(new RetryError(new Error("provider down")));
+      sinon.stub(cron, "schedule").returns({ stop: () => {} } as any);
+      await redis.rpush(job.name, JSON.stringify(1));
+
+      try {
+        await runner.start(redis, logger);
+      } finally {
+        job.job = original;
+      }
+
+      expect(await redis.zcard(`${job.name}:retry`)).to.eq(1);
+      expect(await redis.hlen(`${job.name}:dead-letter`)).to.eq(0);
+    });
+
+    describe("due items", () => {
+      const itemsDone = async (name: string, outcome: string) =>
+        (await collect(global.reader))("job.items", { job_name: name, outcome })[0]?.value ?? 0;
+
+      // the shared runner's query job, left with items that each failed once with RetryError and
+      // wait in the retry set
+      async function withRetriedItems(
+        count: number,
+        f: (poll: { handler: sinon.SinonStub; job: Job<any>; tickPoll: () => Promise<void> }) => Promise<void>
+      ) {
+        const job = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.data`);
+        const original = { job: job.job, retry: job.retry };
+        const handler = sinon.stub();
+        for (let i = 0; i < count; i++) {
+          handler.onCall(i).rejects(new RetryError(new Error("provider down")));
+        }
+        handler.resolves(undefined);
+        job.job = handler;
+        job.retry = { max_attempts: 3, backoff: ["100ms"] };
+        sinon.stub(cron, "schedule").returns({ stop: () => {} } as any);
+        await redis.rpush(job.name, ...multiply(count, (): string => JSON.stringify(faker.datatype.number())));
+        const clock = sinon.useFakeTimers({
+          now: new Date("2026-03-10T12:00:30.000Z"),
+          toFake: ["setInterval", "clearInterval", "Date"]
+        });
+        try {
+          await runner.start(redis, logger);
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(count);
+
+          await f({
+            handler,
+            job,
+            tickPoll: async () => {
+              clock.tick(5000);
+            }
+          });
+        } finally {
+          clock.restore();
+          job.job = original.job;
+          job.retry = original.retry;
+        }
+      }
+
+      it("should work due items as their next attempt and count them", async () => {
+        await withRetriedItems(1, async ({ handler, job, tickPoll }) => {
+          const before = await itemsDone(job.name, "success");
+
+          await tickPoll();
+          await settle();
+
+          expect(handler.callCount).to.eq(2);
+          expect(handler.secondCall.args[1]).to.include({ attempt: 2 });
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(0);
+          expect((await itemsDone(job.name, "success")) - before).to.eq(1);
+        });
+      });
+
+      it("should only look for due items of jobs that have a query", async () => {
+        await withRetriedItems(1, async ({ tickPoll }) => {
+          const evalSpy = sinon.spy(redis, "eval");
+
+          await tickPoll();
+          await settle();
+
+          const keys = evalSpy
+            .getCalls()
+            .filter(c => String(c.args[0]).includes("ZRANGEBYSCORE"))
+            .map(c => c.args[2]);
+          expect(keys).to.include(`${GROUP_NAME}.data:retry`);
+          // retries are on for this job, but it has no items
+          expect(keys).to.not.include(`${GROUP_NAME}.override:retry`);
+        });
+      });
+
+      it("should count the items worked before Redis fails part-way", async () => {
+        await withRetriedItems(2, async ({ handler, job, tickPoll }) => {
+          const failure = new Error("redis went away");
+          const errorLog = sinon.spy(logger, "error");
+          const original = redis.eval.bind(redis) as (...args: any[]) => Promise<unknown>;
+          let pops = 0;
+          sinon
+            .stub(redis, "eval")
+            .callsFake(((script: string, ...args: any[]) =>
+              String(script).includes("ZRANGEBYSCORE") && args[1] === `${job.name}:retry` && ++pops === 2
+                ? Promise.reject(failure)
+                : original(script, ...args)) as any);
+          const before = await itemsDone(job.name, "success");
+
+          await tickPoll();
+          await settle();
+
+          expect(handler.callCount).to.eq(3);
+          expect(errorLog.calledWith(failure)).to.be.true;
+          expect((await itemsDone(job.name, "success")) - before).to.eq(1);
+        });
+      });
+    });
+
+    describe("on real timers", () => {
+      type Polling = { poll(redis: Redis, logger: Logger): Promise<void> };
+      const polls = () => sinon.spy(runner as unknown as Polling, "poll");
+
+      async function startEvery(poll_interval: string) {
+        sinon.stub(cron, "schedule").returns({ stop: () => {} } as unknown as ReturnType<typeof cron.schedule>);
+        await runner.start(redis, logger, { poll_interval });
+      }
+
+      it("should reject an interval that is not a duration of at least a millisecond", async () => {
+        sinon.stub(cron, "schedule").returns({ stop: () => {} } as unknown as ReturnType<typeof cron.schedule>);
+
+        for (const poll_interval of ["soon", "0s", "-1m", "0.4ms"]) {
+          const error = await runner.start(redis, logger, { poll_interval }).then(
+            () => null,
+            err => err
+          );
+
+          expect(error, poll_interval).to.be.instanceOf(Error);
+          expect(error.message).to.include("poll_interval");
+        }
+      });
+
+      it("should poll on the interval it was started with, and stop when stopped", async () => {
+        const spy = polls();
+        await startEvery("50ms");
+
+        await sleep(275);
+        runner.stop();
+        const seen = spy.callCount;
+        await sleep(150);
+
+        expect(seen).to.be.within(3, 6);
+        expect(spy.callCount).to.eq(seen);
+      });
+
+      it("should not pile up polls behind a claim that takes longer than the interval", async () => {
+        const key = `${GROUP_NAME}.override:run-retry`;
+        let claims = 0;
+        const hget = redis.hget.bind(redis) as (...args: unknown[]) => Promise<string | null>;
+        sinon.stub(redis, "hget").callsFake(((k: string, ...rest: unknown[]) => {
+          if (k !== key) {
+            return hget(k, ...rest);
+          }
+          claims++;
+          return sleep(330).then(() => null);
+        }) as unknown as typeof redis.hget);
+        await startEvery("50ms");
+
+        await sleep(300);
+
+        expect(claims).to.eq(1);
+      });
+
+      it("should not catch up with a burst of polls after the event loop was blocked", async () => {
+        const spy = polls();
+        await startEvery("50ms");
+        await sleep(60);
+        const before = spy.callCount;
+
+        const until = Date.now() + 300;
+        while (Date.now() < until) {
+          // block the event loop for six intervals
+        }
+        await sleep(20);
+
+        expect(spy.callCount - before).to.be.at.most(1);
+      });
+    });
+
+    describe("stopping one job", () => {
+      it("should stop the schedule of that job and no other", async () => {
+        const stops = new Map<number, sinon.SinonSpy>();
+        sinon.stub(cron, "schedule").callsFake((() => {
+          const stop = sinon.spy();
+          stops.set(stops.size, stop);
+          return { stop } as unknown as ReturnType<typeof cron.schedule>;
+        }) as unknown as typeof cron.schedule);
+        await runner.start(redis, logger);
+        const jobs = (runner as unknown as { jobs: Job<unknown>[] }).jobs;
+        const index = jobs.findIndex(j => j.name === `${GROUP_NAME}.override`);
+
+        runner.stop(`${GROUP_NAME}.override`);
+
+        expect(stops.get(index)?.calledOnce).to.be.true;
+        expect([...stops.values()].filter(stop => stop.called)).to.have.length(1);
+      });
+
+      it("should ignore a name that is not a job", async () => {
+        sinon.stub(cron, "schedule").returns({ stop: sinon.spy() } as unknown as ReturnType<typeof cron.schedule>);
+        await runner.start(redis, logger);
+
+        expect(() => runner.stop("no.such_job")).to.not.throw();
+      });
+
+      it("should stop polling that job until the runner is started again", async () => {
+        await withPendingRetry(async ({ handler, job, tickPoll }) => {
+          runner.stop(job.name);
+
+          await tickPoll();
+          await settle();
+          expect(handler.callCount).to.eq(1);
+
+          await runner.start(redis, logger);
+          await tickPoll();
+          await settle();
+          expect(handler.callCount).to.eq(2);
+        });
+      });
+
+      it("should keep polling the other jobs", async () => {
+        await withPendingRetry(async ({ job, tickPoll }) => {
+          const hget = sinon.spy(redis, "hget");
+          runner.stop(job.name);
+
+          await tickPoll();
+          await settle();
+
+          const polled = hget.getCalls().map(c => c.args[0]);
+          expect(polled).to.include(`${GROUP_NAME}.data:run-retry`);
+          expect(polled).to.not.include(`${job.name}:run-retry`);
+        });
+      });
+    });
+
+    describe("overlapping polls", () => {
+      // run `poll` by hand on the started shared runner
+      async function startQuietly() {
+        sinon.stub(cron, "schedule").returns({ stop: () => {} } as unknown as ReturnType<typeof cron.schedule>);
+        await runner.start(redis, logger);
+        return () => (runner as unknown as { poll(r: Redis, l: Logger): Promise<void> }).poll(redis, logger);
+      }
+
+      it("should never reject, even when logging a failure throws", async () => {
+        const poll = await startQuietly();
+        sinon.stub(redis, "hget").rejects(new Error("redis went away"));
+        sinon.stub(logger, "error").throws(new Error("logger broke"));
+
+        await poll();
+      });
+
+      it("should not start a second claim of a job while its last claim is still running", async () => {
+        const poll = await startQuietly();
+        const key = `${GROUP_NAME}.override:run-retry`;
+        let claims = 0;
+        const hget = redis.hget.bind(redis) as (...args: unknown[]) => Promise<string | null>;
+        sinon.stub(redis, "hget").callsFake(((k: string, ...rest: unknown[]) => {
+          if (k !== key) {
+            return hget(k, ...rest);
+          }
+          claims++;
+          return sleep(300).then(() => null);
+        }) as unknown as typeof redis.hget);
+
+        const first = poll();
+        await sleep(50);
+        const second = poll();
+        await Promise.all([first, second]);
+        expect(claims).to.eq(1);
+
+        // free again once the claim is over
+        await poll();
+        expect(claims).to.eq(2);
+      });
+
+      it("should not start a second item poll of a job while its last one is still running", async () => {
+        const poll = await startQuietly();
+        const key = `${GROUP_NAME}.data:retry`;
+        let pops = 0;
+        const original = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+        sinon.stub(redis, "eval").callsFake(((script: string, ...rest: unknown[]) => {
+          if (!String(script).includes("ZRANGEBYSCORE") || rest[1] !== key) {
+            return original(script, ...rest);
+          }
+          pops++;
+          return sleep(300).then(() => null);
+        }) as unknown as typeof redis.eval);
+
+        const first = poll();
+        await sleep(50);
+        const second = poll();
+        await Promise.all([first, second]);
+
+        expect(pops).to.eq(1);
+      });
+
+      it("should keep working a job's items while its run retry is still running", async () => {
+        const poll = await startQuietly();
+        const slowKey = `${GROUP_NAME}.data:run-retry`;
+        let pops = 0;
+        const hget = redis.hget.bind(redis) as (...args: unknown[]) => Promise<string | null>;
+        sinon
+          .stub(redis, "hget")
+          .callsFake(((k: string, ...rest: unknown[]) =>
+            k === slowKey ? sleep(300).then(() => null) : hget(k, ...rest)) as unknown as typeof redis.hget);
+        const original = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+        sinon.stub(redis, "eval").callsFake(((script: string, ...rest: unknown[]) => {
+          pops += String(script).includes("ZRANGEBYSCORE") && rest[1] === `${GROUP_NAME}.data:retry` ? 1 : 0;
+          return original(script, ...rest);
+        }) as unknown as typeof redis.eval);
+
+        const first = poll();
+        await sleep(50);
+        await poll();
+        await first;
+
+        // the second poll skipped the run retry that was still running and polled the items
+        expect(pops).to.eq(2);
+      });
+    });
+
+    describe("a run retry and a due item at once", () => {
+      // the shared runner's query job with a due item in the retry set, and a due retry of its
+      // run, since its query threw RetryError on its tick
+      async function withBothDue(
+        f: (poll: {
+          items: sinon.SinonStub;
+          query: sinon.SinonStub;
+          job: Job<unknown>;
+          tickPoll: () => Promise<void>;
+        }) => Promise<void>
+      ) {
+        const job = (runner as any).jobs.find((x: Job<unknown>) => x.name === `${GROUP_NAME}.data`);
+        const original = { job: job.job, retry: job.retry, query: job.query };
+        const items = sinon.stub();
+        items.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        items.resolves(undefined);
+        const query = sinon.stub();
+        query.onFirstCall().rejects(new RetryError(new Error("oracle down")));
+        query.resolves([]);
+        job.job = items;
+        job.query = query;
+        job.retry = { max_attempts: 3, backoff: ["100ms"] };
+
+        const callbacks: (() => Promise<void>)[] = [];
+        sinon.stub(cron, "schedule").callsFake((_expr: string, fn: unknown) => {
+          callbacks.push(fn as () => Promise<void>);
+          return { stop: () => {} } as unknown as ReturnType<typeof cron.schedule>;
+        });
+        await redis.rpush(job.name, JSON.stringify(1));
+        const clock = sinon.useFakeTimers({
+          now: new Date("2026-03-10T12:00:30.000Z"),
+          toFake: ["setInterval", "clearInterval", "Date"]
+        });
+        try {
+          await runner.start(redis, logger);
+          await callbacks[(runner as any).jobs.indexOf(job)]().catch(() => {});
+          // the lock, shortened to the delay, runs out in real time
+          await sleep(200);
+          expect(items.callCount).to.eq(1);
+          expect(query.callCount).to.eq(1);
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(1);
+          expect(await redis.hget(`${job.name}:run-retry`, "attempt")).to.eq("2");
+
+          await f({
+            items,
+            query,
+            job,
+            tickPoll: async () => {
+              clock.tick(5000);
+            }
+          });
+        } finally {
+          clock.restore();
+          job.job = original.job;
+          job.retry = original.retry;
+          job.query = original.query;
+        }
+      }
+
+      it("should still work due items when the run retry cannot be claimed", async () => {
+        await withBothDue(async ({ items, query, job, tickPoll }) => {
+          const failure = new Error("redis went away");
+          const errorLog = sinon.spy(logger, "error");
+          const hget = redis.hget.bind(redis) as (...args: unknown[]) => Promise<string | null>;
+          sinon
+            .stub(redis, "hget")
+            .callsFake(((key: string, ...rest: unknown[]) =>
+              key === `${job.name}:run-retry`
+                ? Promise.reject(failure)
+                : hget(key, ...rest)) as unknown as typeof redis.hget);
+
+          await tickPoll();
+          await settle();
+
+          expect(errorLog.calledWith(failure)).to.be.true;
+          expect(query.callCount).to.eq(1);
+          expect(items.callCount).to.eq(2);
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(0);
+        });
+      });
+
+      it("should still claim the run retry when the due items cannot be worked", async () => {
+        await withBothDue(async ({ items, query, job, tickPoll }) => {
+          const failure = new Error("redis went away");
+          const errorLog = sinon.spy(logger, "error");
+          const original = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+          sinon
+            .stub(redis, "eval")
+            .callsFake(((script: string, ...rest: unknown[]) =>
+              String(script).includes("ZRANGEBYSCORE")
+                ? Promise.reject(failure)
+                : original(script, ...rest)) as unknown as typeof redis.eval);
+
+          await tickPoll();
+          await settle();
+
+          expect(errorLog.calledWith(failure)).to.be.true;
+          expect(items.callCount).to.eq(1);
+          expect(query.callCount).to.eq(2);
+          expect(query.secondCall.args[0]).to.include({ attempt: 2 });
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(1);
+        });
+      });
+    });
+
+    it("should stop polling when stopped", async () => {
+      await withPendingRetry(async ({ handler, tickPoll }) => {
+        runner.stop();
+
+        await tickPoll();
+        await settle();
+
+        expect(handler.callCount).to.eq(1);
+      });
+    });
+
+    it("should log a claim that fails and poll again on the next tick", async () => {
+      await withPendingRetry(async ({ handler, tickPoll }) => {
+        const failure = new Error("redis went away");
+        const errorLog = sinon.spy(logger, "error");
+        const hget = sinon.stub(redis, "hget").rejects(failure);
+
+        await tickPoll();
+        await settle();
+        hget.restore();
+
+        expect(errorLog.calledWith(failure)).to.be.true;
+        expect(handler.callCount).to.eq(1);
+
+        await tickPoll();
+        await settle();
+
+        expect(handler.callCount).to.eq(2);
+      });
     });
   });
 

@@ -1,7 +1,7 @@
-import { ExitError, JobInfo, RetryError, markLogged, retryDelay, takeLogged, wrapHandler } from "../retry";
+import { ExitError, JobInfo, RetryError, delayMs, markLogged, retryDelay, takeLogged, wrapHandler } from "../retry";
 import { ItemCounts, JobTelemetry, RunOutcome, nextDueAfter } from "./telemetry";
-import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { Job, getJobs } from "./decorators";
+import { SpanStatusCode, trace } from "@opentelemetry/api";
 import cron, { ScheduledTask } from "node-cron";
 
 import { Container } from "inversify";
@@ -11,6 +11,15 @@ import { RedisQueue } from "./queue";
 import ms from "ms";
 import { v4 as uuid } from "uuid";
 
+export interface StartOptions {
+  /**
+   * how often pending retries are looked for, in `ms` format. Defaults to 5s. A retry is only
+   * scheduled when it is due `RETRY_POLL_INTERVAL` before the next tick, so a longer interval can
+   * let one be claimed after its tick. Meant for tests
+   */
+  poll_interval?: string;
+}
+
 interface ScheduledJob<T> extends Job<T> {
   task: ScheduledTask;
 }
@@ -19,6 +28,9 @@ export class JobRunner {
   private jobs: ScheduledJob<any>[];
   private lockID: string;
   private telemetry: JobTelemetry;
+  private poller: NodeJS.Timeout;
+  private polling = new Set<string>();
+  private stopped = new Set<string>();
 
   /**
    * Set up a job runner to run jobs attached using the cron decorators
@@ -36,8 +48,11 @@ export class JobRunner {
    * immediately if they have pending jobs on the queue
    * @param redis redis for storing pending jobs
    * @param logger logger to track jobs
+   * @param options how the runner is run
    */
-  async start(redis: Redis, logger: Logger) {
+  async start(redis: Redis, logger: Logger, options: StartOptions = {}) {
+    const interval = pollInterval(options.poll_interval);
+    this.stopped.clear();
     const preruns = [];
     this.telemetry?.close();
     this.telemetry = new JobTelemetry(redis, this.jobs, logger);
@@ -47,24 +62,69 @@ export class JobRunner {
 
       // schedule job for later
       j.task = cron.schedule(j.schedule, () =>
-        runJob(redis, this.lockID, j, logger, this.telemetry).catch(err => {
+        runJob(redis, this.lockID, j, logger, this.telemetry).catch((err: unknown) => {
           // runs log their own failures
           if (!takeLogged(err)) {
-            logger.error(err, { job_name: j.name });
+            logger.error(unwrap(err), { job_name: j.name });
           }
         })
       );
 
       // only immediately run if a setup exists.
       if (j.query) {
-        const queue = new RedisQueue(j.name, redis, j.retries, j.timeout);
+        const queue = queueFor(j, redis);
         // we don't need to fill if queue already has items
         preruns.push(workQueue(queue, j, logger, this.telemetry));
       }
     }
 
+    // pending retries are picked up on a fixed beat
+    clearInterval(this.poller);
+    this.poller = setInterval(() => this.poll(redis, logger), interval);
+    this.poller.unref?.();
+
     await Promise.all(preruns);
     return;
+  }
+
+  /**
+   * Work the pending retries of every job that has retries on: its run retry, and for a job with
+   * a query, its items that are due. Each is its own path, so one failing does not stop the other
+   * or the other jobs, and a path that an earlier poll is still working on is skipped. It never
+   * rejects, since nothing awaits the interval that calls it
+   */
+  private async poll(redis: Redis, logger: Logger) {
+    const logFailure = (j: Job<unknown>) => (err: unknown) => {
+      // runs log their own failures
+      if (!takeLogged(err)) {
+        logger.error(unwrap(err), { job_name: j.name });
+      }
+    };
+
+    const path = async (j: Job<unknown>, name: string, work: () => Promise<unknown>) => {
+      const id = `${j.name}:${name}`;
+      if (this.polling.has(id)) {
+        return;
+      }
+
+      this.polling.add(id);
+      try {
+        await work();
+      } catch (err) {
+        logFailure(j)(err);
+      } finally {
+        this.polling.delete(id);
+      }
+    };
+
+    await Promise.allSettled(
+      this.jobs
+        .filter(j => retriesRuns(j) && !this.stopped.has(j.name))
+        .flatMap(j => [
+          path(j, "run", () => claimRunRetry(redis, this.lockID, j, logger, this.telemetry)),
+          j.query ? path(j, "items", () => workDueItems(queueFor(j, redis), j, logger, this.telemetry)) : undefined
+        ])
+    );
   }
 
   /**
@@ -82,22 +142,26 @@ export class JobRunner {
   }
 
   /**
-   * Cancel specific or all pending scheduled tasks. Bare in mind jobs being run
+   * Cancel specific or all pending scheduled tasks. A job that is stopped is also taken out of
+   * retry polling until the runner is started again. Bare in mind jobs being run
    * while this method is called will still complete.
-   * @param job name of the job to be stopped
+   * @param job name of the job to be stopped, as registered: the cron group's name in lower case,
+   * a dot and the job's name
    */
   stop(job?: string) {
     if (!job) {
       this.telemetry?.close();
+      clearInterval(this.poller);
       return this.jobs.forEach(j => j.task?.stop());
     }
 
-    const task = this.jobs.find(j => j.job.name === job)?.task;
-    if (!task) {
+    const found = this.jobs.find(j => j.name === job);
+    if (!found) {
       return;
     }
 
-    return task.stop();
+    this.stopped.add(found.name);
+    return found.task?.stop();
   }
 }
 
@@ -182,14 +246,42 @@ return 1`;
 export const RETRY_POLL_INTERVAL = ms("5s");
 
 /**
+ * Work out how often to poll, throwing when it is not a duration of at least a millisecond
+ */
+function pollInterval(value?: string) {
+  if (value === undefined) {
+    return RETRY_POLL_INTERVAL;
+  }
+
+  const interval = Math.round(delayMs("poll_interval", value));
+  if (interval < 1) {
+    throw new Error(`poll_interval must be at least 1ms, got ${JSON.stringify(value)}`);
+  }
+  return interval;
+}
+
+/**
  * Whether a job's failed runs are tried again from Redis. Jobs with a single attempt write
  * none of the run-retry state
  */
-function retriesRuns(j: Job<any>) {
+function retriesRuns(j: Job<unknown>) {
   return j.retry.max_attempts > 1;
 }
 
-function runRetryKey(j: Job<any>) {
+/**
+ * The queue a job's items are kept in. A job that retries gets its items retried from Redis
+ * under its policy, with a lease on each item's key as long as the job's compute time. Any other
+ * job keeps retrying items in-process from `retries` and `timeout`
+ */
+function queueFor<T>(j: Job<T>, redis: Redis) {
+  if (!retriesRuns(j)) {
+    return new RedisQueue<T>(j.name, redis, j.retries, j.timeout);
+  }
+
+  return new RedisQueue<T>(j.name, redis, { retry: j.retry, key: j.key, lease: j.maxComputeTime });
+}
+
+function runRetryKey(j: Job<unknown>) {
   return `${j.name}:run-retry`;
 }
 
@@ -217,7 +309,7 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
   } else {
     ownsLock = await acquireLock(redis, j.name, token, j.maxComputeTime);
   }
-  const queue = new RedisQueue(j.name, redis, j.retries, j.timeout);
+  const queue = queueFor(j, redis);
   const scheduledAt = new Date(Math.floor(Date.now() / 1000) * 1000);
 
   if (!ownsLock) {
@@ -264,7 +356,7 @@ export async function claimRunRetry<T>(
     return false;
   }
 
-  const queue = new RedisQueue(j.name, redis, j.retries, j.timeout);
+  const queue = queueFor(j, redis);
   const info = runInfo(j, new Date(Number(scheduledAt)), Number(attempt));
   await runOwned(redis, token, j, queue, info, logger, telemetry);
   return true;
@@ -276,7 +368,7 @@ export async function claimRunRetry<T>(
  */
 async function evalClaim(
   redis: Redis,
-  j: Job<any>,
+  j: Job<unknown>,
   token: string,
   mode: "start" | "claim",
   period = ms(j.maxComputeTime),
@@ -374,9 +466,9 @@ async function retryRun(
   redis: Redis,
   logger: Logger,
   token: string,
-  j: Job<any>,
+  j: Job<unknown>,
   info: JobInfo,
-  err: any,
+  err: unknown,
   failed: "failed" | "query_failed"
 ): Promise<RunResult> {
   const error = unwrap(err);
@@ -522,6 +614,20 @@ async function workQueue<T>(
 }
 
 /**
+ * Work the items of a job that are due for another attempt and record them. The counts are
+ * recorded even if Redis fails part-way, with the items worked before it did. They are not
+ * attributed to a run, since the items belong to whichever run first queued them
+ */
+async function workDueItems<T>(queue: RedisQueue<T>, j: Job<T>, logger: Logger, telemetry?: JobTelemetry) {
+  const items: ItemCounts = { success: 0, failed: 0, retried: 0 };
+  try {
+    await queue.workDue(itemHandler(j, queue), logger, items);
+  } finally {
+    await telemetry?.recordItems(j.name, items).catch(err => logger.error(err, { job_name: j.name }));
+  }
+}
+
+/**
  * What a run's handler and query are told about the attempt. The key is the tick it
  * was scheduled at, so every attempt of one run shares it.
  *
@@ -571,7 +677,7 @@ function tapQueued<T>(ts: T[] | AsyncGenerator<T[]>, onQueued: (n: number) => vo
   })();
 }
 
-function unwrap(err: any): Error {
+function unwrap(err: unknown): Error {
   if ((err instanceof RetryError || err instanceof ExitError) && err.wrapped) {
     return err.wrapped;
   }
