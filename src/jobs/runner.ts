@@ -245,8 +245,12 @@ return 1`;
  */
 export const RETRY_POLL_INTERVAL = ms("5s");
 
+// the longest delay a timer can hold: Node runs a longer one every millisecond
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
+
 /**
- * Work out how often to poll, throwing when it is not a duration of at least a millisecond
+ * Work out how often to poll, throwing when it is not a duration of at least a millisecond that
+ * a timer can hold
  */
 function pollInterval(value?: string) {
   if (value === undefined) {
@@ -254,8 +258,8 @@ function pollInterval(value?: string) {
   }
 
   const interval = Math.round(delayMs("poll_interval", value));
-  if (interval < 1) {
-    throw new Error(`poll_interval must be at least 1ms, got ${JSON.stringify(value)}`);
+  if (interval < 1 || interval > MAX_TIMER_DELAY) {
+    throw new Error(`poll_interval must be between 1ms and ${MAX_TIMER_DELAY}ms, got ${JSON.stringify(value)}`);
   }
   return interval;
 }

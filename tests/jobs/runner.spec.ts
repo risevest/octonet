@@ -1425,10 +1425,10 @@ describe("JobRunner#start", () => {
         await runner.start(redis, logger, { poll_interval });
       }
 
-      it("should reject an interval that is not a duration of at least a millisecond", async () => {
+      it("should reject an interval that is not a duration of at least a millisecond and a timer can hold", async () => {
         sinon.stub(cron, "schedule").returns({ stop: () => {} } as unknown as ReturnType<typeof cron.schedule>);
 
-        for (const poll_interval of ["soon", "0s", "-1m", "0.4ms"]) {
+        for (const poll_interval of ["soon", "0s", "-1m", "0.4ms", "2147483648ms", "30d"]) {
           const error = await runner.start(redis, logger, { poll_interval }).then(
             () => null,
             err => err
@@ -1437,6 +1437,12 @@ describe("JobRunner#start", () => {
           expect(error, poll_interval).to.be.instanceOf(Error);
           expect(error.message).to.include("poll_interval");
         }
+      });
+
+      it("should accept the longest interval a timer can hold", async () => {
+        sinon.stub(cron, "schedule").returns({ stop: () => {} } as unknown as ReturnType<typeof cron.schedule>);
+
+        await runner.start(redis, logger, { poll_interval: "2147483647ms" });
       });
 
       it("should poll on the interval it was started with, and stop when stopped", async () => {
