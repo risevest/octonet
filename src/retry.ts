@@ -1,6 +1,5 @@
-import ms from "ms";
-
 import { Logger } from "./logging/logger";
+import ms from "ms";
 
 /**
  * Configuration for retrying work whose handler throws `RetryError`
@@ -55,6 +54,13 @@ export const DEFAULT_RETRY: Required<RetryConfig> = {
   max_attempts: 5,
   backoff: ["10s", "1m", "5m", "15m"]
 };
+
+/**
+ * Whether a policy retries failed work: with a single attempt it never does
+ */
+export function retriesOn(retry: Required<RetryConfig>): boolean {
+  return retry.max_attempts > 1;
+}
 
 /**
  * Work out the retry policy of a job, throwing when the configuration is invalid so a bad
@@ -216,7 +222,7 @@ export function takeLogged(error: unknown) {
 
 /**
  * Create a wrapper function that logs input and errror. A `RetryError` is the handler asking
- * for another attempt, so it is logged at info.
+ * for another attempt, so it is left for whoever decides what becomes of the attempt to log.
  * @param logger octonet logger
  * @param fn function to be wrapped.
  */
@@ -226,10 +232,7 @@ export function wrapHandler<T = any, I = any>(logger: Logger, fn: (t: T, info?: 
     try {
       await fn(data, info);
     } catch (error) {
-      if (error instanceof RetryError) {
-        // not marked as logged: whoever gives up on the retry logs it as an error
-        logger.log("handler asked for a retry", { data, error: error.message });
-      } else {
+      if (!(error instanceof RetryError)) {
         logger.error(error, { data });
         markLogged(error);
       }

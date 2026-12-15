@@ -1,5 +1,5 @@
 import { faker } from "@faker-js/faker";
-import { metrics } from "@opentelemetry/api";
+import { metrics, trace } from "@opentelemetry/api";
 import { expect } from "chai";
 import { Container } from "inversify";
 import IORedis, { Redis } from "ioredis";
@@ -436,6 +436,74 @@ describe("runJob", () => {
         expect(handler.callCount).to.eq(1);
         expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
         expect(await redis.get(`${j.name}:lock`)).to.eq("another-run");
+      });
+    });
+
+    describe("what a run reports about its attempt", () => {
+      // the fields of the "job finished" lines of the logger
+      const finished = (spy: sinon.SinonSpy) =>
+        spy
+          .getCalls()
+          .map(c => c.args as [string, Record<string, unknown>])
+          .filter(([message]) => message === "job finished")
+          .map(([, fields]) => fields);
+
+      function failsOnce() {
+        const handler = sinon.stub();
+        handler.onFirstCall().rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        return handler;
+      }
+
+      it("should log the attempt, the limit and the key on the finished line, retried at info", async () => {
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+        const infoLog = sinon.spy(logger, "log");
+        const errorLog = sinon.spy(logger, "error");
+
+        try {
+          await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+          await sleep(200);
+          await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+        } finally {
+          infoLog.restore();
+          errorLog.restore();
+        }
+
+        const [first, second] = finished(infoLog);
+        expect(first).to.include({ outcome: "retried", attempt: 1, max_attempts: 3, error: "provider down" });
+        expect(second).to.include({ outcome: "success", attempt: 2, max_attempts: 3 });
+        expect(first.key).to.be.a("string");
+        expect(second.key).to.eq(first.key);
+        expect(errorLog.getCalls().filter(c => (c.args[0] as Error).message === "provider down")).to.have.length(0);
+      });
+
+      it("should put the attempt on the span", async () => {
+        const attributes: [string, unknown][] = [];
+        const span = {
+          setAttribute: (key: string, value: unknown) => attributes.push([key, value]),
+          recordException: () => {},
+          setStatus: () => {},
+          end: () => {}
+        };
+        trace.disable();
+        trace.setGlobalTracerProvider({
+          getTracer: () => ({
+            startSpan: () => span,
+            startActiveSpan: (_name: string, ...rest: unknown[]) =>
+              (rest[rest.length - 1] as (s: unknown) => unknown)(span)
+          })
+        } as unknown as Parameters<typeof trace.setGlobalTracerProvider>[0]);
+        const j = retryJob({ retry: { max_attempts: 3, backoff: ["100ms"] }, job: failsOnce() });
+
+        try {
+          await runJob(redis, faker.datatype.uuid(), j, logger).catch(() => {});
+          await sleep(200);
+          await claimRunRetry(redis, faker.datatype.uuid(), j, logger);
+        } finally {
+          trace.disable();
+        }
+
+        expect(attributes.filter(([key]) => key === "job.attempt").map(([, value]) => value)).to.deep.eq([1, 2]);
       });
     });
 
@@ -1372,6 +1440,20 @@ describe("JobRunner#start", () => {
           expect(handler.secondCall.args[1]).to.include({ attempt: 2 });
           expect(await redis.zcard(`${job.name}:retry`)).to.eq(0);
           expect((await itemsDone(job.name, "success")) - before).to.eq(1);
+        });
+      });
+
+      it("should log an item that fails for good once, through the runner's wrapper and the queue's", async () => {
+        await withRetriedItems(1, async ({ handler, tickPoll }) => {
+          const error = new Error("boom");
+          handler.onSecondCall().rejects(error);
+          const errorLog = sinon.spy(logger, "error");
+
+          await tickPoll();
+          await settle();
+
+          expect(handler.callCount).to.eq(2);
+          expect(errorLog.getCalls().filter(c => c.args[0] === error)).to.have.length(1);
         });
       });
 

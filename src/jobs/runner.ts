@@ -1,4 +1,14 @@
-import { ExitError, JobInfo, RetryError, delayMs, markLogged, retryDelay, takeLogged, wrapHandler } from "../retry";
+import {
+  ExitError,
+  JobInfo,
+  RetryError,
+  delayMs,
+  markLogged,
+  retriesOn,
+  retryDelay,
+  takeLogged,
+  wrapHandler
+} from "../retry";
 import { ItemCounts, JobTelemetry, RunOutcome, nextDueAfter } from "./telemetry";
 import { Job, getJobs } from "./decorators";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
@@ -119,7 +129,7 @@ export class JobRunner {
 
     await Promise.allSettled(
       this.jobs
-        .filter(j => retriesRuns(j) && !this.stopped.has(j.name))
+        .filter(j => retriesOn(j.retry) && !this.stopped.has(j.name))
         .flatMap(j => [
           path(j, "run", () => claimRunRetry(redis, this.lockID, j, logger, this.telemetry)),
           j.query ? path(j, "items", () => workDueItems(queueFor(j, redis), j, logger, this.telemetry)) : undefined
@@ -265,20 +275,12 @@ function pollInterval(value?: string) {
 }
 
 /**
- * Whether a job's failed runs are tried again from Redis. Jobs with a single attempt write
- * none of the run-retry state
- */
-function retriesRuns(j: Job<unknown>) {
-  return j.retry.max_attempts > 1;
-}
-
-/**
  * The queue a job's items are kept in. A job that retries gets its items retried from Redis
  * under its policy, with a lease on each item's key as long as the job's compute time. Any other
  * job keeps retrying items in-process from `retries` and `timeout`
  */
 function queueFor<T>(j: Job<T>, redis: Redis) {
-  if (!retriesRuns(j)) {
+  if (!retriesOn(j.retry)) {
     return new RedisQueue<T>(j.name, redis, j.retries, j.timeout);
   }
 
@@ -303,7 +305,7 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
   // each execution locks with its own value, so a run can tell its lock from a later run's
   const token = `${lockID}:${uuid()}`;
   let ownsLock: boolean;
-  if (retriesRuns(j)) {
+  if (retriesOn(j.retry)) {
     const [taken, pendingAttempt] = await evalClaim(redis, j, token, "start");
     ownsLock = taken === 1;
     // a retry still waiting at the next tick should have run before it
@@ -428,6 +430,7 @@ async function runOwned<T>(
 
     const duration = (Date.now() - startedAt) / 1000;
     span.setAttribute("job.outcome", result.outcome);
+    span.setAttribute("job.attempt", info.attempt);
     if ("error" in result) {
       span.recordException(result.error);
       span.setStatus({ code: SpanStatusCode.ERROR, message: result.error.message });
@@ -443,6 +446,9 @@ async function runOwned<T>(
 
     logger.log("job finished", {
       job_name: j.name,
+      key: info.key,
+      attempt: info.attempt,
+      max_attempts: info.max_attempts,
       outcome: result.outcome,
       duration_seconds: duration,
       error: "error" in result ? result.error.message : undefined
@@ -476,7 +482,7 @@ async function retryRun(
   failed: "failed" | "query_failed"
 ): Promise<RunResult> {
   const error = unwrap(err);
-  if (retriesRuns(j) && err instanceof RetryError && info.attempt < j.retry.max_attempts) {
+  if (retriesOn(j.retry) && err instanceof RetryError && info.attempt < j.retry.max_attempts) {
     const delay = retryDelay(j.retry.backoff, info.attempt);
     const due = Date.now() + delay;
     const nextTick = nextDueAfter(j.schedule, info.scheduled_at.getTime());
