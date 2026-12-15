@@ -548,6 +548,12 @@ async function runQuery<T>(
     let source: T[] | AsyncGenerator<T[]>;
     try {
       source = await j.query(info);
+      if (!Array.isArray(source) && typeof source?.[Symbol.asyncIterator] !== "function") {
+        throw new Error(
+          `${j.name}: query returned ${describeValue(source)}, expected an array or an async generator of arrays. ` +
+            "Return [] when there is nothing to queue"
+        );
+      }
     } catch (err) {
       error = unwrap(err);
       retry = err instanceof RetryError ? err : undefined;
@@ -675,6 +681,20 @@ function itemHandler<T>(j: Job<T>, queue: RedisQueue<T>) {
  * from the query itself ends the chunks and is reported to `onError`; errors from
  * the queue still propagate.
  */
+/**
+ * Name what a query returned for its error, by type, so the text always reads the same and a
+ * value that cannot be turned into a string, or holds data, is never printed
+ */
+function describeValue(value: unknown): string {
+  if (value === undefined || value === null) {
+    return String(value);
+  }
+  if (typeof value === "object") {
+    return "an object";
+  }
+  return `a ${typeof value}`;
+}
+
 function tapQueued<T>(ts: T[] | AsyncGenerator<T[]>, onQueued: (n: number) => void, onError: (err: any) => void) {
   if (Array.isArray(ts)) {
     return ts;
