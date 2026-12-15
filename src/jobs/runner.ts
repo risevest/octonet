@@ -483,12 +483,17 @@ async function retryRun(
 ): Promise<RunResult> {
   const error = unwrap(err);
   if (retriesOn(j.retry) && err instanceof RetryError && info.attempt < j.retry.max_attempts) {
-    const delay = retryDelay(j.retry.backoff, info.attempt);
-    const due = Date.now() + delay;
+    const now = Date.now();
     const nextTick = nextDueAfter(j.schedule, info.scheduled_at.getTime());
-    if (nextTick !== null && due > nextTick - RETRY_POLL_INTERVAL) {
-      return { outcome: failed, error };
+    let delay = retryDelay(j.retry, info.attempt);
+    if (nextTick !== null) {
+      const window = nextTick - RETRY_POLL_INTERVAL - now;
+      if (retryDelay({ ...j.retry, jitter: 0 }, info.attempt) > window) {
+        return { outcome: failed, error };
+      }
+      delay = Math.min(delay, window);
     }
+    const due = now + delay;
 
     // a run that a newer run replaced cannot schedule a retry, and one that cannot save its
     // retry fails with its own error
