@@ -449,11 +449,11 @@ describe("JobTelemetry", () => {
   describe("the next run when a run retry is pending", () => {
     // an every-minute job that started at 12:00:10, with a lock that lasts half an hour
     const start = new Date("2026-03-10T12:00:10.000Z").getTime();
-    const job = (max_attempts: number): Job<number> => ({
+    const job = (maxAttempts: number): Job<number> => ({
       ...randomJob(),
       schedule: "* * * * *",
       maxComputeTime: "30m",
-      retry: { max_attempts, backoff: ["10s"] }
+      retry: { max_attempts: maxAttempts, backoff: ["10s"] }
     });
 
     async function nextDue(j: Job<number>, retryDue?: number) {
@@ -861,9 +861,9 @@ describe("JobTelemetry", () => {
   });
 
   describe("retry gauges", () => {
-    const retryJob = (query = false, max_attempts = 4): Job<number> => ({
+    const retryJob = (query = false, maxAttempts = 4): Job<number> => ({
       ...randomJob(query),
-      retry: { max_attempts, backoff: ["1s"] }
+      retry: { max_attempts: maxAttempts, backoff: ["1s"] }
     });
 
     async function gauges(jobs: Job<number>[]) {

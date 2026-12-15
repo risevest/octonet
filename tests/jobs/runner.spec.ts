@@ -538,6 +538,55 @@ describe("runJob", () => {
         expect(await redis.hlen(`${j.name}:dead-letter`)).to.eq(0);
       });
 
+      async function runWithTelemetry(j: Job<number>) {
+        const { meter, reader } = testMeter();
+        const telemetry = new JobTelemetry(redis, [j], logger, meter);
+        await runJob(redis, faker.datatype.uuid(), j, logger, telemetry);
+        return collect(reader);
+      }
+
+      it("should count retried items and leave their run a success", async () => {
+        const handler = sinon.stub();
+        handler.onCall(0).rejects(new RetryError(new Error("provider down")));
+        handler.onCall(1).rejects(new RetryError(new Error("provider down")));
+        handler.resolves(undefined);
+        const j = retryJob({
+          query: async () => [1, 2],
+          key: (n: number) => `item-${n}`,
+          job: handler,
+          retry: { max_attempts: 3, backoff: ["10s"] }
+        });
+
+        const points = await runWithTelemetry(j);
+
+        // only items that end in dead-letter make a run partial
+        expectOnlyOutcome(points, j.name, "success");
+        const items = (outcome: string) => points("job.items", { job_name: j.name, outcome })[0].value;
+        expect([items("retried"), items("success"), items("failed")]).to.deep.eq([2, 0, 0]);
+        expect(points("job.last_run.items", { job_name: j.name, outcome: "retried" })[0].value).to.eq(2);
+      });
+
+      it("should not count a copy that waits for the lease of its key", async () => {
+        const handler = sinon.stub().resolves(undefined);
+        const j = retryJob({
+          query: async () => [1],
+          key: (n: number) => `item-${n}`,
+          job: handler,
+          retry: { max_attempts: 3, backoff: ["10s"] }
+        });
+        // another copy of the same unit of work holds the lease
+        await redis.set(`${j.name}:key:item-1`, "another-attempt", "PX", 5000);
+
+        const points = await runWithTelemetry(j);
+
+        expect(handler.called).to.be.false;
+        expect(await redis.zcard(`${j.name}:retry`)).to.eq(1);
+        expectOnlyOutcome(points, j.name, "success");
+        for (const outcome of ["success", "failed", "retried"]) {
+          expect(points("job.items", { job_name: j.name, outcome })[0].value, outcome).to.eq(0);
+        }
+      });
+
       it("should hold the lease of an item's key while its handler runs", async () => {
         let during: string | null = null;
         let remaining = 0;

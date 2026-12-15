@@ -63,6 +63,14 @@ for i = 4, #ARGV do
 end
 return 1`;
 
+type Reply = [Error | null, unknown];
+
+// the commands queued for every job: its run state and the size of its dead-letter hash
+const STATE_COMMANDS = 2;
+// the commands queued besides for a job that retries: the size and the oldest entry of the retry
+// set, and the due time of the run's retry
+const RETRY_COMMANDS = 3;
+
 export class JobTelemetry {
   private runs: Counter;
   private items: Counter;
@@ -256,29 +264,35 @@ export class JobTelemetry {
    * Report the pending retries of a job that retries: the items in the retry set, and the earliest
    * due time of the oldest item and of the run's retry, or 0 when none is pending
    */
-  private observeRetries(result: BatchObservableResult, j: Job<any>, replies: [Error | null, unknown][]) {
-    const [[countErr, count], [oldestErr, oldest], [runErr, runDue]] = replies;
+  private observeRetries(
+    result: BatchObservableResult,
+    name: string,
+    [countErr, count]: Reply,
+    [oldestErr, oldest]: Reply,
+    [runErr, runDue]: Reply
+  ) {
     const failure = countErr ?? oldestErr ?? runErr;
     if (failure) {
-      this.logger.error(failure, { job_name: j.name });
+      this.logger.error(failure, { job_name: name });
       return;
     }
 
     const due = [(oldest as string[])[1], runDue as string | null]
       .filter((t): t is string => t !== undefined && t !== null)
       .map(Number);
-    result.observe(this.retryItems, count as number, { job_name: j.name });
-    result.observe(this.retryOldestDue, due.length === 0 ? 0 : Math.min(...due) / 1000, { job_name: j.name });
+    result.observe(this.retryItems, count as number, { job_name: name });
+    result.observe(this.retryOldestDue, due.length === 0 ? 0 : Math.min(...due) / 1000, { job_name: name });
   }
 
   private async observe(result: BatchObservableResult) {
     const pipeline = this.redis.pipeline();
-    // where each job's replies start, since a job that retries has three more than other jobs
-    const offsets: number[] = [];
+    // where each job's replies start, since a job that retries has more than other jobs
+    const layout: { at: number; retries: boolean }[] = [];
     let queued = 0;
     for (const j of this.jobs) {
-      offsets.push(queued);
-      queued += retriesOn(j.retry) ? 5 : 2;
+      const retries = retriesOn(j.retry);
+      layout.push({ at: queued, retries });
+      queued += STATE_COMMANDS + (retries ? RETRY_COMMANDS : 0);
       pipeline.hmget(
         stateKey(j.name),
         "start",
@@ -293,14 +307,14 @@ export class JobTelemetry {
         ...DURATION_BUCKETS.map(le => `duration_le_${le}`)
       );
       pipeline.hlen(`${j.name}:dead-letter`);
-      if (retriesOn(j.retry)) {
+      if (retries) {
         pipeline.zcard(`${j.name}:retry`);
         pipeline.zrange(`${j.name}:retry`, 0, 0, "WITHSCORES");
         pipeline.hget(`${j.name}:run-retry`, "due");
       }
     }
 
-    let replies: [Error | null, unknown][];
+    let replies: Reply[];
     try {
       replies = await pipeline.exec();
     } catch (err) {
@@ -309,11 +323,14 @@ export class JobTelemetry {
     }
 
     this.jobs.forEach((j, i) => {
-      const [stateErr, state] = replies[offsets[i]];
-      const [deadErr, dead] = replies[offsets[i] + 1];
-      const retryReplies = retriesOn(j.retry) ? replies.slice(offsets[i] + 2, offsets[i] + 5) : [];
+      const { at, retries } = layout[i];
+      const [stateErr, state] = replies[at];
+      const [deadErr, dead] = replies[at + 1];
+      const [countReply, oldestReply, runDueReply] = retries
+        ? replies.slice(at + STATE_COMMANDS, at + STATE_COMMANDS + RETRY_COMMANDS)
+        : [];
       // a retry that cannot be read leaves the lock expiry alone
-      const pendingRunDue = retryReplies[2]?.[1];
+      const pendingRunDue = runDueReply?.[1];
       const runRetryDue = typeof pendingRunDue === "string" ? Number(pendingRunDue) : null;
       if (stateErr || deadErr) {
         this.logger.error(stateErr ?? deadErr, { job_name: j.name });
@@ -367,8 +384,8 @@ export class JobTelemetry {
       }
 
       result.observe(this.retryMaxAttempts, j.retry.max_attempts, attrs);
-      if (retriesOn(j.retry)) {
-        this.observeRetries(result, j, retryReplies);
+      if (retries) {
+        this.observeRetries(result, j.name, countReply, oldestReply, runDueReply);
       }
     });
   }

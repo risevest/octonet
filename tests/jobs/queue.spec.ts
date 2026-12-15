@@ -993,9 +993,9 @@ describe("RedisQueue logging of item attempts", () => {
   const ERROR = 50;
   const name = "logged_items";
 
-  const policy = (max_attempts: number) =>
+  const policy = (maxAttempts: number) =>
     new RedisQueue<number>(name, redis, {
-      retry: { max_attempts, backoff: ["10ms"] },
+      retry: { max_attempts: maxAttempts, backoff: ["10ms"] },
       key: n => `item-${n}`
     });
   const records = (level: number) => buffer.records.filter((r: { level: number }) => r.level === level);
@@ -1040,6 +1040,40 @@ describe("RedisQueue logging of item attempts", () => {
     expect(failures()).to.have.length(1);
     expect(failures()[0].err.message).to.eq("provider down");
     expect(failures()[0]).to.include({ key: "item-1", attempt: 2, max_attempts: 2 });
+  });
+
+  it("should log the item's payload with the failure that ends its attempts", async () => {
+    const queue = policy(2);
+    await queue.fill([42]);
+    const handler = async () => {
+      throw new RetryError(new Error("provider down"));
+    };
+
+    await queue.work(handler, logger);
+    await sleep(50);
+    await queue.workDue(handler, logger);
+
+    expect(failures()).to.have.length(1);
+    expect(failures()[0].data).to.eq(42);
+  });
+
+  it("should name an item by its id in the logs when the queue has no key", async () => {
+    const keyless = new RedisQueue<number>(name, redis, { retry: { max_attempts: 2, backoff: ["10ms"] } });
+    await keyless.fill([1]);
+    const handler = async () => {
+      throw new RetryError(new Error("provider down"));
+    };
+
+    await keyless.work(handler, logger);
+    await sleep(50);
+    await keyless.workDue(handler, logger);
+
+    const [retried] = retries();
+    const [failed] = failures();
+    expect(retried.key).to.be.undefined;
+    expect(retried.item_id).to.be.a("string").with.length.above(0);
+    // the same item on its last attempt
+    expect(failed.item_id).to.eq(retried.item_id);
   });
 
   it("should log an error that is not a retry once, at error", async () => {
