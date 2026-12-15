@@ -18,6 +18,36 @@ export interface RetryConfig {
 }
 
 /**
+ * Configuration for retrying a job's runs and items. Besides what AMQP workers take, a job's
+ * delays can be spread and capped, which workers have no use for
+ */
+export interface JobRetryConfig extends RetryConfig {
+  /**
+   * how far each delay may stray either way, as a fraction of the delay from 0 to 1, so items
+   * that failed together do not all retry together. 0.2 turns a 10s delay into one between 8s
+   * and 12s. Defaults to 0.2, and to 0 for the legacy `retries` and `timeout`
+   */
+  jitter?: number;
+  /**
+   * the longest any single wait can be, in `ms` format, applied after the jitter. Defaults to no limit.
+   * The one wait it does not limit is a retry deferred because another copy of its key is running,
+   * which is never shorter than a second
+   */
+  max_delay?: string;
+}
+
+/**
+ * A retry policy with its defaults filled in and every field checked. `max_delay` stays unset
+ * when there is no limit
+ */
+export interface ResolvedRetry {
+  max_attempts: number;
+  backoff: string[];
+  jitter: number;
+  max_delay?: string;
+}
+
+/**
  * Details of the current delivery, passed to handlers as their last argument
  */
 export interface DeliveryInfo {
@@ -50,15 +80,16 @@ export interface JobInfo extends DeliveryInfo {
   scheduled_at?: Date;
 }
 
-export const DEFAULT_RETRY: Required<RetryConfig> = {
+export const DEFAULT_RETRY: ResolvedRetry = {
   max_attempts: 5,
-  backoff: ["10s", "1m", "5m", "15m"]
+  backoff: ["10s", "1m", "5m", "15m"],
+  jitter: 0.2
 };
 
 /**
  * Whether a policy retries failed work: with a single attempt it never does
  */
-export function retriesOn(retry: Required<RetryConfig>): boolean {
+export function retriesOn(retry: ResolvedRetry): boolean {
   return retry.max_attempts > 1;
 }
 
@@ -69,11 +100,7 @@ export function retriesOn(retry: Required<RetryConfig>): boolean {
  * on each retry as `retryOnRequest` does, so a job that sets neither runs once.
  * @param config the job's configuration as written by the user
  */
-export function resolveRetry(config: {
-  retry?: RetryConfig;
-  retries?: number;
-  timeout?: string;
-}): Required<RetryConfig> {
+export function resolveRetry(config: { retry?: JobRetryConfig; retries?: number; timeout?: string }): ResolvedRetry {
   const { retry, retries, timeout } = config;
 
   if (retries !== undefined && (!Number.isInteger(retries) || retries < 0)) {
@@ -93,13 +120,25 @@ export function resolveRetry(config: {
     }
     backoff.forEach(d => delayMs("retry.backoff", d));
 
+    const jitter = retry.jitter ?? DEFAULT_RETRY.jitter;
+    if (typeof jitter !== "number" || !(jitter >= 0 && jitter <= 1)) {
+      throw new Error(`retry.jitter must be a number from 0 to 1, got ${JSON.stringify(jitter)}`);
+    }
+    if (retry.max_delay !== undefined) {
+      delayMs("retry.max_delay", retry.max_delay);
+    }
+
     // copy, so no job can change the defaults or another job's list
-    return { max_attempts, backoff: [...backoff] };
+    const policy: ResolvedRetry = { max_attempts, backoff: [...backoff], jitter };
+    if (retry.max_delay !== undefined) {
+      policy.max_delay = retry.max_delay;
+    }
+    return policy;
   }
 
   const count = retries ?? 0;
   const backoff = retryTimeouts(count, firstDelay ?? ms(DEFAULT_TIMEOUT)).map(t => `${t}ms`);
-  return { max_attempts: count + 1, backoff };
+  return { max_attempts: count + 1, backoff, jitter: 0 };
 }
 
 const DEFAULT_TIMEOUT = "10s";
@@ -124,16 +163,25 @@ export function delayMs(field: string, value: string): number {
 
 /**
  * How long to wait before the next attempt, in milliseconds. The last delay is reused once
- * the list runs out, and an empty list retries at once.
- * @param backoff delays in `ms` format, validated by `resolveRetry`
+ * the list runs out and an empty list retries at once. The delay moves by up to `jitter` of
+ * itself either way, then is held to `max_delay`, so the limit holds at the top of the spread.
+ * @param policy the job's policy, validated by `resolveRetry`
  * @param attempt the attempt that just failed, starting from 1
+ * @param random a draw from 0 up to but not including 1, replaceable so tests are exact
  */
-export function retryDelay(backoff: string[], attempt: number): number {
+export function retryDelay(
+  policy: Pick<ResolvedRetry, "backoff" | "jitter" | "max_delay">,
+  attempt: number,
+  random: () => number = Math.random
+): number {
+  const { backoff, jitter, max_delay } = policy;
   if (backoff.length === 0) {
     return 0;
   }
 
-  return ms(backoff[Math.min(attempt, backoff.length) - 1]);
+  const base = ms(backoff[Math.min(attempt, backoff.length) - 1]);
+  const spread = Math.round(base * (1 + jitter * (2 * random() - 1)));
+  return max_delay === undefined ? spread : Math.min(spread, Math.floor(ms(max_delay)));
 }
 
 /**

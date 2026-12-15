@@ -90,6 +90,13 @@ describe("Decorators#job validation", () => {
     ["a delay does not parse", { retry: { backoff: ["10s", "soon"] } }],
     ["a delay is negative", { retry: { backoff: ["-5s"] } }],
     ["backoff is not a list", { retry: { backoff: "10s" as any } }],
+    ["jitter is negative", { retry: { jitter: -0.1 } }],
+    ["jitter is above 1", { retry: { jitter: 1.5 } }],
+    ["jitter is NaN", { retry: { jitter: NaN } }],
+    ["jitter is not a number", { retry: { jitter: "20%" as any } }],
+    ["max_delay does not parse", { retry: { max_delay: "soon" } }],
+    ["max_delay is negative", { retry: { max_delay: "-5s" } }],
+    ["max_delay is not a string", { retry: { max_delay: 5000 as any } }],
     ["retries is negative", { retries: -1 }],
     ["retries is a fraction", { retries: 1.5 }],
     ["timeout does not parse", { retries: 1, timeout: "soon" }],
@@ -99,7 +106,10 @@ describe("Decorators#job validation", () => {
   invalid.forEach(([reason, config]) => {
     it(`should throw at boot when ${reason}`, () => {
       // a named field in the message, not a crash from reading a bad value
-      expect(() => job("invalid", "0 0 * * *", config)).to.throw(Error, /max_attempts|backoff|retries|timeout/);
+      expect(() => job("invalid", "0 0 * * *", config)).to.throw(
+        Error,
+        /max_attempts|backoff|jitter|max_delay|retries|timeout/
+      );
     });
   });
 
@@ -143,22 +153,30 @@ describe("Decorators#getJobs", () => {
 
     it("should map retries and timeout to a policy with max_attempts = retries + 1", () => {
       // retries: 2, timeout: "5s" doubles the delay on each retry: 5s then 10s
-      expect(policyOf("normal")).to.deep.eq({ max_attempts: 3, backoff: ["5000ms", "10000ms"] });
+      expect(policyOf("normal")).to.deep.eq({ max_attempts: 3, backoff: ["5000ms", "10000ms"], jitter: 0 });
       // retries: 3 with the default 10s timeout: 10s, 20s, 40s
-      expect(policyOf("data")).to.deep.eq({ max_attempts: 4, backoff: ["10000ms", "20000ms", "40000ms"] });
+      expect(policyOf("data")).to.deep.eq({ max_attempts: 4, backoff: ["10000ms", "20000ms", "40000ms"], jitter: 0 });
     });
 
     it("should let retry override the legacy fields", () => {
-      expect(policyOf("override")).to.deep.eq({ max_attempts: 3, backoff: ["1s", "2s"] });
+      expect(policyOf("override")).to.deep.eq({ max_attempts: 3, backoff: ["1s", "2s"], jitter: 0.2 });
     });
 
     it("should fill missing retry fields with the defaults", () => {
-      expect(policyOf("partial")).to.deep.eq({ max_attempts: 2, backoff: ["10s", "1m", "5m", "15m"] });
-      expect(policyOf("default_policy")).to.deep.eq({ max_attempts: 5, backoff: ["10s", "1m", "5m", "15m"] });
+      expect(policyOf("partial")).to.deep.eq({ max_attempts: 2, backoff: ["10s", "1m", "5m", "15m"], jitter: 0.2 });
+      expect(policyOf("default_policy")).to.deep.eq({
+        max_attempts: 5,
+        backoff: ["10s", "1m", "5m", "15m"],
+        jitter: 0.2
+      });
     });
 
     it("should treat a field set to undefined as missing", () => {
-      expect(policyOf("unset_fields")).to.deep.eq({ max_attempts: 5, backoff: ["10s", "1m", "5m", "15m"] });
+      expect(policyOf("unset_fields")).to.deep.eq({
+        max_attempts: 5,
+        backoff: ["10s", "1m", "5m", "15m"],
+        jitter: 0.2
+      });
     });
 
     it("should give each job its own backoff list", () => {

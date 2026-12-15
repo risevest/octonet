@@ -3,7 +3,7 @@ import { keyBy } from "lodash";
 import nodecron from "node-cron";
 
 import { collectMetadata } from "../mq/decorators";
-import { JobInfo, RetryConfig, resolveRetry } from "../retry";
+import { JobInfo, JobRetryConfig, ResolvedRetry, resolveRetry } from "../retry";
 
 export interface CronMetadata {
   name: string;
@@ -29,7 +29,7 @@ export interface JobConfig {
    * and the runner's retry poll works them when they are due. A job with one attempt is not
    * retried. Handlers are told which attempt is running
    */
-  retry?: RetryConfig;
+  retry?: JobRetryConfig;
   /**
    * names the unit of work for a query item so it can be told apart across attempts.
    * Required when a job with a query sets `retry`, and not allowed on a job without a query
@@ -59,7 +59,7 @@ export interface Job<T> extends JobConfig {
    * the retry policy resolved from `retry`, or from `retries` and `timeout`. A job with more
    * than one attempt retries its runs and items from Redis under it
    */
-  retry: Required<RetryConfig>;
+  retry: ResolvedRetry;
   query?(info?: JobInfo): Promise<T[]>;
   job(t?: T, info?: JobInfo): Promise<void>;
 }
