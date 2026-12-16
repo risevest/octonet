@@ -341,12 +341,12 @@ function wrapHandler(topic: string, logger: Logger, handler: Function, maxDelive
 
   return async function (msg: JsMsg) {
     const data = codec.decode(msg.data);
-    childLogger.log({ data, subject: msg.subject });
+    childLogger.log({ subject: msg.subject });
     try {
       const info: DeliveryInfo = { attempt: msg.info.redeliveryCount, max_attempts: maxDeliver };
       await handler(data, info);
     } catch (err) {
-      childLogger.error(err, { data, subject: msg.subject });
+      childLogger.error(err, { subject: msg.subject });
       throw err;
     }
   };

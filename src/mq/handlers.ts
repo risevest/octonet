@@ -49,11 +49,11 @@ export function collapse(handler: Function, middleware: Middleware[]): Function 
  */
 export function loggerMiddleware(logger: Logger): Middleware {
   return async (data: any, handler: Function) => {
-    logger.log({ data });
+    logger.log({});
     try {
       await handler(data);
     } catch (error) {
-      logger.error(error, { data });
+      logger.error(error);
       throw error;
     }
   };
