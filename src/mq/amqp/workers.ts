@@ -366,11 +366,11 @@ function wrapHandler(queue: string, logger: Logger, handler: Function) {
 
   return async function (msg: ConsumeMessage, info: DeliveryInfo) {
     const data = JSON.parse(msg.content.toString(), dateReviver);
-    childLogger.log({ data });
+    childLogger.log({});
     try {
       await handler(data, info);
     } catch (err) {
-      childLogger.error(err, { data });
+      childLogger.error(err);
       throw err;
     }
   };
