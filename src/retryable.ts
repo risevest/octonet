@@ -31,21 +31,31 @@ const transientPostgresCodes = new Set([
   "08006"
 ]);
 
+// serialization failure and deadlock: Postgres rolled the transaction back, even at COMMIT
+const rolledBackPostgresCodes = new Set(["40001", "40P01"]);
+
 // pg throws these without a code when the connection goes away mid-query
 const pgConnectionLostMessages = ["Connection terminated unexpectedly", "Connection terminated"];
 
 const REQUEST_TIMEOUT = 408;
 const TOO_MANY_REQUESTS = 429;
 const INTERNAL_SERVER_ERROR = 500;
+// the server can never handle the request
+const permanentServerStatuses = new Set([501, 505]);
 
 /**
  * Wraps a temporary error (network, timeout, 408, 429, 5xx, Postgres concurrency) in a `RetryError`
- * and returns any other error as is, so handlers can `throw toRetryable(err)`.
+ * and returns any other error as is, so handlers can `throw toRetryable(err)`. A failure during COMMIT
+ * is only retried when Postgres reports a rollback, since the transaction may have committed.
+ * A `RetryError` around a permanent error is unwrapped to it.
+ *
+ * A timeout or lost connection can still mean the work was applied, so only use it where the work
+ * is safe to run twice: effects carry stable ids and receivers deduplicate them.
  */
 export function toRetryable(err: unknown): unknown {
   // a RetryError is judged by what it wraps; a bare one is a deliberate retry
   if (err instanceof RetryError) {
-    if (err.wrapped === undefined) {
+    if (err.wrapped == null) {
       return err;
     }
 
@@ -70,37 +80,56 @@ function isTransient(err: unknown): err is Error {
     return err.status === undefined ? networkErrorCodes.has(err.axios_code) : isTransientStatus(err.status);
   }
 
+  if (!(err instanceof Error)) {
+    return false;
+  }
+
   // an axios call made without octonet's agent
   if (isAxiosError(err) && err.response) {
     return isTransientStatus(err.response.status);
   }
 
-  if (isPgConnectionLost(err)) {
+  const code = errorCode(err);
+
+  // like 08007, any other failure during COMMIT may have committed
+  if (isCommit(err)) {
+    return rolledBackPostgresCodes.has(code);
+  }
+
+  if (isPgConnectionLost(err) || isPoolTimeout(err)) {
     return true;
   }
 
-  // checked by name so a second copy of knex in a service still matches
-  if (err instanceof Error && err.name === "KnexTimeoutError") {
-    return true;
-  }
-
-  if (err instanceof Error && "code" in err && typeof err.code === "string") {
-    return networkErrorCodes.has(err.code) || transientPostgresCodes.has(err.code);
-  }
-
-  return false;
+  return networkErrorCodes.has(code) || transientPostgresCodes.has(code);
 }
 
 function isTransientStatus(status: number): boolean {
-  return status >= INTERNAL_SERVER_ERROR || status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
+  if (status >= INTERNAL_SERVER_ERROR) {
+    return !permanentServerStatuses.has(status);
+  }
+
+  return status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
 }
 
-// only pg's plain Error counts; knex prefixes the message with "<sql> - ".
-// Not during COMMIT: like 08007, the transaction may have committed
-function isPgConnectionLost(err: unknown): boolean {
-  if (!(err instanceof Error) || err.constructor !== Error || /^COMMIT\b/i.test(err.message)) {
+function errorCode(err: Error): string | undefined {
+  return "code" in err && typeof err.code === "string" ? err.code : undefined;
+}
+
+// knex prefixes the message with the SQL it ran; END is Postgres's alias for COMMIT
+function isCommit(err: Error): boolean {
+  return /^\s*(COMMIT|END)\b[^\n]*? - /i.test(err.message);
+}
+
+// only pg's plain Error counts; knex prefixes the message with "<sql> - "
+function isPgConnectionLost(err: Error): boolean {
+  if (err.constructor !== Error || typeof err.message !== "string") {
     return false;
   }
 
   return pgConnectionLostMessages.some(message => err.message === message || err.message.endsWith(` - ${message}`));
+}
+
+// by name so a second copy of knex still matches; a query timeout has the same name but its query may still commit
+function isPoolTimeout(err: Error): boolean {
+  return err.name === "KnexTimeoutError" && /Timeout acquiring a connection/.test(err.message);
 }

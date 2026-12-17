@@ -67,6 +67,11 @@ describe("toRetryable", () => {
     }
   });
 
+  it("should not retry a server error that can never succeed", () => {
+    expectUnchanged(new APIError(url, 501, {}));
+    expectUnchanged(new APIError(url, 505, {}));
+  });
+
   it("should retry a rate limit or a request timeout", () => {
     expectRetry(new APIError(url, 429, {}));
     expectRetry(new APIError(url, 408, {}));
@@ -135,6 +140,25 @@ describe("toRetryable", () => {
     expectUnchanged(new Error("COMMIT; - Connection terminated unexpectedly"));
     expectUnchanged(new Error("COMMIT; - Connection terminated"));
     expectUnchanged(new Error("commit - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("  COMMIT; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("END; - Connection terminated unexpectedly"));
+  });
+
+  it("should not retry a network or connection error during COMMIT", () => {
+    for (const code of ["ECONNRESET", "ETIMEDOUT", "EPIPE", "57P01", "57P02", "08006"]) {
+      expectUnchanged(Object.assign(new Error(`COMMIT; - read ${code}`), { code }));
+    }
+  });
+
+  it("should retry a serialization failure or deadlock reported at COMMIT", () => {
+    expectRetry(Object.assign(new Error("COMMIT; - could not serialize access"), { code: "40001" }));
+    expectRetry(Object.assign(new Error("COMMIT; - deadlock detected"), { code: "40P01" }));
+  });
+
+  it("should still retry a statement whose name only starts like COMMIT", () => {
+    expectRetry(Object.assign(new Error("select * from committees - read ECONNRESET"), { code: "ECONNRESET" }));
+    expectRetry(Object.assign(new Error("ENDPOINT unreachable"), { code: "ENETUNREACH" }));
+    expectRetry(Object.assign(new Error("end of stream"), { code: "ECONNRESET" }));
   });
 
   it("should not retry an error that only resembles a dropped connection", () => {
@@ -150,12 +174,21 @@ describe("toRetryable", () => {
     expectRetry(err);
   });
 
+  it("should not retry a knex query timeout, since the query may still commit", () => {
+    const err = new Error("Defined query timeout of 1000ms exceeded when running query.");
+    err.name = "KnexTimeoutError";
+
+    expectUnchanged(err);
+  });
+
   it("should keep a RetryError that wraps nothing or a temporary error", () => {
     const bare = new RetryError();
+    const wrapsNull = new RetryError(null);
     const temporary = new RetryError(new TimeoutError(url, 10_000));
     const nested = new RetryError(new RetryError(new TimeoutError(url, 10_000)));
 
     expect(toRetryable(bare)).to.equal(bare);
+    expect(toRetryable(wrapsNull)).to.equal(wrapsNull);
     expect(toRetryable(temporary)).to.equal(temporary);
     expect(toRetryable(nested)).to.equal(nested);
   });
@@ -176,6 +209,8 @@ describe("toRetryable", () => {
       new Error("boom"),
       new TypeError("bug"),
       { code: "ECONNRESET" },
+      { isAxiosError: true, response: { status: 503 } },
+      Object.assign(new Error(), { message: undefined }),
       "a string",
       undefined,
       null,
