@@ -1,3 +1,5 @@
+import { isAxiosError } from "axios";
+
 import { APIError, HttpError, TimeoutError } from "./http/errors";
 import { RetryError } from "./retry";
 
@@ -59,12 +61,17 @@ function isTransient(err: unknown): err is Error {
   }
 
   if (err instanceof APIError) {
-    return err.status >= INTERNAL_SERVER_ERROR || err.status === REQUEST_TIMEOUT || err.status === TOO_MANY_REQUESTS;
+    return isTransientStatus(err.status);
   }
 
-  // HttpError keeps no status; ERR_BAD_RESPONSE is axios's code for a 5xx
+  // raw() turns every failure into an HttpError, with a status only when a response came back
   if (err instanceof HttpError) {
-    return networkErrorCodes.has(err.axios_code) || err.axios_code === "ERR_BAD_RESPONSE";
+    return err.status === undefined ? networkErrorCodes.has(err.axios_code) : isTransientStatus(err.status);
+  }
+
+  // an axios call made without octonet's agent
+  if (isAxiosError(err) && err.response) {
+    return isTransientStatus(err.response.status);
   }
 
   if (isPgConnectionLost(err)) {
@@ -81,6 +88,10 @@ function isTransient(err: unknown): err is Error {
   }
 
   return false;
+}
+
+function isTransientStatus(status: number): boolean {
+  return status >= INTERNAL_SERVER_ERROR || status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
 }
 
 // only pg's plain Error counts; knex prefixes the message with "<sql> - "

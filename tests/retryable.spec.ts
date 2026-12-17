@@ -1,4 +1,4 @@
-import { AxiosError } from "axios";
+import { AxiosError, AxiosResponse } from "axios";
 import { expect } from "chai";
 
 import { toRetryable as exportedToRetryable } from "../src";
@@ -22,6 +22,13 @@ const networkCodes = [
 
 function httpError(code: string) {
   return new HttpError(url, new AxiosError(`${code} rise-wallets`, code));
+}
+
+function responseError(status: number) {
+  const code = status >= 500 ? "ERR_BAD_RESPONSE" : "ERR_BAD_REQUEST";
+  const response = { status, statusText: "", headers: {}, config: {}, data: {} } as AxiosResponse;
+
+  return new AxiosError(`Request failed with status code ${status}`, code, undefined, {}, response);
 }
 
 function postgresError(code: string) {
@@ -71,9 +78,22 @@ describe("toRetryable", () => {
     }
   });
 
-  it("should classify an HTTP error without a status by axios's code", () => {
-    expectRetry(httpError("ERR_BAD_RESPONSE"));
-    expectUnchanged(httpError("ERR_BAD_REQUEST"));
+  it("should classify an HTTP error from raw() by its status", () => {
+    for (const status of [408, 429, 500, 503]) {
+      expectRetry(new HttpError(url, responseError(status)));
+    }
+    for (const status of [400, 404, 409, 422]) {
+      expectUnchanged(new HttpError(url, responseError(status)));
+    }
+  });
+
+  it("should classify a raw axios error that got a response by its status", () => {
+    for (const status of [408, 429, 500, 503]) {
+      expectRetry(responseError(status));
+    }
+    for (const status of [400, 404, 409, 422]) {
+      expectUnchanged(responseError(status));
+    }
   });
 
   it("should retry a raw network error", () => {
