@@ -15,10 +15,12 @@ export class NoAuthorizationTokenError extends Error {
 export class HttpError extends Error {
   readonly axios_code: string;
   readonly axios_message: string;
+  readonly status?: number;
   constructor(url: string, rawError: AxiosError) {
     super(`Request to ${url} failed`);
     this.axios_code = rawError.code;
     this.axios_message = rawError.message;
+    this.status = rawError.response?.status;
   }
 }
 
