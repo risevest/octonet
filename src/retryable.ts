@@ -116,14 +116,11 @@ function errorCode(err: Error): string | undefined {
   return "code" in err && typeof err.code === "string" ? err.code : undefined;
 }
 
-// quoted strings, quoted names, dollar-quoted bodies and comments, so text inside them can't look like a COMMIT
-const sqlLiterals = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\$(\w*)\$[\s\S]*?\$\1\$|--[^\n]*|\/\*[\s\S]*?\*\//g;
-
-// knex prefixes the message with "<sql> - "; a COMMIT or END (its alias) starts the SQL or follows a ";"
-const commitStatement = /(?:^|;)\s*(?:COMMIT|END)\b[\s\S]*? - /i;
-
+// knex prefixes the message with "<sql> - ". Any COMMIT or END word in that SQL counts, even in a string or
+// comment: a false match only skips a retry, while a missed one could apply the work twice
 function isCommit(err: Error): boolean {
-  return typeof err.message === "string" && commitStatement.test(err.message.replace(sqlLiterals, " "));
+  const separator = typeof err.message === "string" ? err.message.lastIndexOf(" - ") : -1;
+  return separator !== -1 && /\b(COMMIT|END)\b/i.test(err.message.slice(0, separator));
 }
 
 // only pg's plain Error counts; knex prefixes the message with "<sql> - "

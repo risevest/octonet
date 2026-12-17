@@ -149,17 +149,16 @@ describe("toRetryable", () => {
     expectUnchanged(new Error("update wallets set balance = 1; commit; - Connection terminated unexpectedly"));
   });
 
-  it("should not mistake COMMIT inside a string or comment for a COMMIT", () => {
-    for (const sql of [
-      "insert into notes (body) values ('a;end')",
-      "insert into notes (body) values ('it''s; commit')",
-      'select "x;commit" from notes',
-      "select $$; commit $$",
-      "select 1 -- ; commit",
-      "select 1 /* ; end */"
-    ]) {
-      expectRetry(new Error(`${sql} - Connection terminated unexpectedly`));
-    }
+  it("should not retry when COMMIT is hidden by comments", () => {
+    expectUnchanged(new Error("/* outer /* inner */ outer */ COMMIT; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("COMMIT; -- transaction complete - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("END; -- done - Connection terminated unexpectedly"));
+    expectUnchanged(Object.assign(new Error("/* a /* b */ c */ COMMIT; - read ECONNRESET"), { code: "ECONNRESET" }));
+  });
+
+  it("should skip the retry when COMMIT or END only appears in the SQL's text", () => {
+    expectUnchanged(new Error("insert into notes (body) values ('a;end') - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("select 1 -- commit - Connection terminated unexpectedly"));
   });
 
   it("should judge an error that has a code by its code, not its message", () => {
