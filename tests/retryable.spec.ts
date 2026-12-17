@@ -149,6 +149,24 @@ describe("toRetryable", () => {
     expectUnchanged(new Error("update wallets set balance = 1; commit; - Connection terminated unexpectedly"));
   });
 
+  it("should not mistake COMMIT inside a string or comment for a COMMIT", () => {
+    for (const sql of [
+      "insert into notes (body) values ('a;end')",
+      "insert into notes (body) values ('it''s; commit')",
+      'select "x;commit" from notes',
+      "select $$; commit $$",
+      "select 1 -- ; commit",
+      "select 1 /* ; end */"
+    ]) {
+      expectRetry(new Error(`${sql} - Connection terminated unexpectedly`));
+    }
+  });
+
+  it("should judge an error that has a code by its code, not its message", () => {
+    expectUnchanged(Object.assign(new Error("Connection terminated unexpectedly"), { code: "08007" }));
+    expectUnchanged(Object.assign(new Error("select 1 - Connection terminated"), { code: "08P01" }));
+  });
+
   it("should not retry a network or connection error during COMMIT", () => {
     for (const code of ["ECONNRESET", "ETIMEDOUT", "EPIPE", "57P01", "57P02", "08006"]) {
       expectUnchanged(Object.assign(new Error(`COMMIT; - read ${code}`), { code }));

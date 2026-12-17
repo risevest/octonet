@@ -96,7 +96,8 @@ function isTransient(err: unknown): err is Error {
     return rolledBackPostgresCodes.has(code);
   }
 
-  if (isPgConnectionLost(err) || isPoolTimeout(err)) {
+  // pg's message-only errors carry no code, so a coded error is judged by its code
+  if ((code === undefined && isPgConnectionLost(err)) || isPoolTimeout(err)) {
     return true;
   }
 
@@ -115,12 +116,14 @@ function errorCode(err: Error): string | undefined {
   return "code" in err && typeof err.code === "string" ? err.code : undefined;
 }
 
-// knex prefixes the message with "<sql> - "; a COMMIT or END (its alias) may start the SQL or follow a ";",
-// after any whitespace, newlines or SQL comments
-const commitStatement = /(?:^|;)\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(?:COMMIT|END)\b[\s\S]*? - /i;
+// quoted strings, quoted names, dollar-quoted bodies and comments, so text inside them can't look like a COMMIT
+const sqlLiterals = /'(?:[^']|'')*'|"(?:[^"]|"")*"|\$(\w*)\$[\s\S]*?\$\1\$|--[^\n]*|\/\*[\s\S]*?\*\//g;
+
+// knex prefixes the message with "<sql> - "; a COMMIT or END (its alias) starts the SQL or follows a ";"
+const commitStatement = /(?:^|;)\s*(?:COMMIT|END)\b[\s\S]*? - /i;
 
 function isCommit(err: Error): boolean {
-  return commitStatement.test(err.message);
+  return typeof err.message === "string" && commitStatement.test(err.message.replace(sqlLiterals, " "));
 }
 
 // only pg's plain Error counts; knex prefixes the message with "<sql> - "
