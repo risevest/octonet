@@ -1,7 +1,7 @@
 # 0001. Retryable jobs: shared retry types, derived ids and three design decisions
 
 - Status: proposed
-- Date: 2026-12-07
+- Date: 2026-12-07, updated 2026-12-17
 - Tracking issue: #143 (ticket M0-1, #144)
 - Needs approval from: the author of #138, and Operation RECON's tech lead
 
@@ -17,18 +17,18 @@ Operation RECON (risevest/rise-moneyio#1327) derives wallet leg ids with each se
 
 `src/retry.ts` exports:
 
-- `RetryConfig`: `{ max_attempts?: number; backoff?: string[] }`, as in #138.
+- `RetryConfig`: `{ max_attempts?: number; backoff?: string[] }`, as in #138. Jobs extend it as `JobRetryConfig`, which adds `jitter` and `max_delay` (decision 4).
 - `DeliveryInfo`: `{ attempt: number; max_attempts: number }`, as in #138. `attempt` starts at 1.
 - The defaults: 5 attempts, backoff `["10s", "1m", "5m", "15m"]`, as in #138.
-- `retryDelay(backoff, attempt)`: the delay before the next attempt.
+- `retryDelay(policy, attempt)`: the delay before a job's next attempt. NATS consumers keep their own delay lookup in `src/mq/nats/consumers.ts`, since they do not use jitter or a maximum delay.
 
 `src/mq` re-exports them, so #138's public API does not change. Jobs add `JobInfo extends DeliveryInfo` with `job_name`, `key` and, for runs, `scheduled_at`.
 
-Whichever of #138 and the job work merges second moves the types into `src/retry.ts`.
+#138 merged first, on 2026-12-12, with the types in `src/mq`. The job work (#163) moves them into `src/retry.ts`.
 
 ### 2. `effectID` derives request ids; `legId` derives legs
 
-`effectID(info, effect)` returns `uuidv5("<job_name>:<key>:<effect>", NAMESPACE)`. The namespace is fixed, and a test pins a known output.
+`effectID(info, effect)` returns `uuidv5("<job_name>:<key>:<effect>", NAMESPACE)`. The namespace is fixed, and a test pins a known output. It throws when the job sets no `key`, and when the job name or the effect contains `:`, so two different effects can never share an id.
 
 - A job uses `effectID` to derive the id of the request it creates, so every retry of an item reuses the same id.
 - Where a service has `legId`, each leg of that request is `legId(requestId, leg)`. The job does not call `effectID` for legs.
@@ -42,7 +42,7 @@ On SIGTERM the job runner stops taking new items and waits for the ones in progr
 
 The deadline must be shorter than the pod's termination grace period. The value is set in M3-1.
 
-Reclaiming items after a hard kill (a crash or an out-of-memory kill) is out of scope. It needs a lease on items in progress, which is a separate design.
+Reclaiming items after a hard kill (a crash or an out-of-memory kill) is out of scope. It needs a lease on items in progress, which is a separate design. The per-key lease in #166 is not that lease: it stops two copies of the same key running together, and does not put a killed item back in the queue.
 
 Work: M3-1 in octonet, then one wiring ticket per service (M3-2).
 
@@ -50,26 +50,32 @@ Work: M3-1 in octonet, then one wiring ticket per service (M3-2).
 
 `retryDelay` applies jitter to the configured delay and caps the result, so items that failed together during an outage do not all come due at once.
 
-Proposed, for review in M1-8:
+Decided, as built in #170:
 
-- Equal jitter: half the configured delay, plus a random amount up to the other half.
-- A maximum delay of 1 hour, configurable per job.
+- Jitter of plus or minus 20% of the configured delay, so a 10s delay becomes one between 8s and 12s. A job can set `jitter` from 0 to 1. This keeps the average delay equal to the configured one.
+- No maximum delay by default. A job can set `max_delay`, which is applied after the jitter. The default backoff tops out at 15 minutes, so a default limit would only ever shorten a delay a job chose on purpose.
 
-Consumers get the same behaviour only if the author of #138 agrees; until then it applies to jobs.
+Jitter and `max_delay` apply to jobs only. Consumers keep the delays in #138.
 
 Work: M1-8.
 
 ### 5. `toRetryable` lives in octonet (TRPD 16.5)
 
-`toRetryable(err)` turns temporary errors into `RetryError`: network errors, timeouts, HTTP 429 and 5xx. Other 4xx responses stay permanent. Jobs in all eight services need it, so octonet exports it.
+`toRetryable(err)` turns temporary errors into `RetryError`. Jobs in all eight services need it, so octonet exports it. As built in #174, a temporary error is:
 
-RECON's helper in rise-moneyio (RECON M0-2, rise-moneyio#1330) uses the octonet export instead of keeping its own copy. This needs RECON's agreement.
+- a network error or a timeout, including a Knex timeout;
+- HTTP 408, 429 and 5xx. Every other 4xx response stays permanent;
+- a Postgres error that means the statement did not take effect: a serialization failure, a deadlock, a server restart, too many connections, or a lost connection.
+
+A connection lost during `COMMIT` is not temporary, because the transaction may have committed.
+
+RECON's helper in rise-moneyio (RECON M0-2, rise-moneyio#1330) uses the octonet export instead of keeping its own copy. This needs RECON's agreement, on the list above as well as on where the function lives.
 
 Work: M1-9.
 
 ## Consequences
 
-- #138 and the job work can merge in either order without changing each other's public API.
+- The job work moves #138's types without changing its public API.
 - Every service derives ids the same way, and a leg id never depends on which attempt created it.
 - Deploys stop sending items in progress to dead-letter, as long as an item finishes before the deadline. Hard kills still do.
 - After an outage, retries spread over time instead of arriving together.
