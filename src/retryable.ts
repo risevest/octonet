@@ -115,9 +115,12 @@ function errorCode(err: Error): string | undefined {
   return "code" in err && typeof err.code === "string" ? err.code : undefined;
 }
 
-// knex prefixes the message with the SQL it ran; END is Postgres's alias for COMMIT
+// knex prefixes the message with "<sql> - "; a COMMIT or END (its alias) may start the SQL or follow a ";",
+// after any whitespace, newlines or SQL comments
+const commitStatement = /(?:^|;)\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(?:COMMIT|END)\b[\s\S]*? - /i;
+
 function isCommit(err: Error): boolean {
-  return /^\s*(COMMIT|END)\b[^\n]*? - /i.test(err.message);
+  return commitStatement.test(err.message);
 }
 
 // only pg's plain Error counts; knex prefixes the message with "<sql> - "

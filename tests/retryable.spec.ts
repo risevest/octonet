@@ -142,6 +142,11 @@ describe("toRetryable", () => {
     expectUnchanged(new Error("commit - Connection terminated unexpectedly"));
     expectUnchanged(new Error("  COMMIT; - Connection terminated unexpectedly"));
     expectUnchanged(new Error("END; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("COMMIT\n; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("END\n  ; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("/* autofund */ COMMIT; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("-- autofund\nCOMMIT; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("update wallets set balance = 1; commit; - Connection terminated unexpectedly"));
   });
 
   it("should not retry a network or connection error during COMMIT", () => {
