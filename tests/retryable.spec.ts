@@ -1,0 +1,161 @@
+import { AxiosError } from "axios";
+import { expect } from "chai";
+
+import { toRetryable as exportedToRetryable } from "../src";
+import { APIError, HttpError, TimeoutError } from "../src/http/errors";
+import { RetryError } from "../src/retry";
+import { toRetryable } from "../src/retryable";
+
+const url = "http://rise-wallets/wallets";
+const networkCodes = [
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ERR_NETWORK"
+];
+
+function httpError(code: string) {
+  return new HttpError(url, new AxiosError(`${code} rise-wallets`, code));
+}
+
+function postgresError(code: string) {
+  return Object.assign(new Error(`postgres error ${code}`), { code });
+}
+
+function expectRetry(err: unknown) {
+  const result = toRetryable(err);
+
+  expect(result, String(err)).to.be.instanceOf(RetryError);
+  expect((result as RetryError).wrapped).to.equal(err);
+}
+
+function expectUnchanged(err: unknown) {
+  expect(toRetryable(err), String(err)).to.equal(err);
+}
+
+describe("toRetryable", () => {
+  it("should be exported from the package root", () => {
+    expect(exportedToRetryable).to.equal(toRetryable);
+  });
+
+  it("should retry an HTTP call that timed out", () => {
+    expectRetry(new TimeoutError(url, 10_000));
+  });
+
+  it("should retry an HTTP call that failed on the network or DNS", () => {
+    for (const code of networkCodes) {
+      expectRetry(httpError(code));
+    }
+  });
+
+  it("should retry a server error", () => {
+    for (const status of [500, 502, 503, 504]) {
+      expectRetry(new APIError(url, status, {}));
+    }
+  });
+
+  it("should retry a rate limit or a request timeout", () => {
+    expectRetry(new APIError(url, 429, {}));
+    expectRetry(new APIError(url, 408, {}));
+  });
+
+  it("should not retry any other client error", () => {
+    for (const status of [400, 401, 403, 404, 409, 422]) {
+      expectUnchanged(new APIError(url, status, {}));
+    }
+  });
+
+  it("should classify an HTTP error without a status by axios's code", () => {
+    expectRetry(httpError("ERR_BAD_RESPONSE"));
+    expectUnchanged(httpError("ERR_BAD_REQUEST"));
+  });
+
+  it("should retry a raw network error", () => {
+    for (const code of networkCodes) {
+      expectRetry(Object.assign(new Error(`${code} rise-wallets`), { code }));
+      expectRetry(new AxiosError(`${code} rise-wallets`, code));
+    }
+  });
+
+  it("should not retry a raw error whose code is not a network failure", () => {
+    expectUnchanged(Object.assign(new Error("no such file"), { code: "ENOENT" }));
+    expectUnchanged(new AxiosError("bad request", "ERR_BAD_REQUEST"));
+  });
+
+  it("should retry a Postgres serialization failure or deadlock", () => {
+    expectRetry(postgresError("40001"));
+    expectRetry(postgresError("40P01"));
+  });
+
+  it("should retry while Postgres restarts or runs out of connections", () => {
+    for (const code of ["57P01", "57P03", "53300", "08000", "08001", "08003", "08006"]) {
+      expectRetry(postgresError(code));
+    }
+  });
+
+  it("should not retry a Postgres error that would fail again", () => {
+    for (const code of ["23505", "23503", "22P02", "08007", "08P01", "08004"]) {
+      expectUnchanged(postgresError(code));
+    }
+  });
+
+  it("should retry when the Postgres connection drops mid-query", () => {
+    expectRetry(new Error("Connection terminated unexpectedly"));
+    expectRetry(new Error("Connection terminated"));
+    expectRetry(new Error("select 1 - Connection terminated unexpectedly"));
+  });
+
+  it("should not retry an error that only resembles a dropped connection", () => {
+    expectUnchanged(new Error("Connection terminated by the provider"));
+    expectUnchanged(new Error("select 1 - Connection terminated early"));
+    expectUnchanged(new TypeError("Connection terminated"));
+  });
+
+  it("should retry when the knex pool has no free connection", () => {
+    const err = new Error("Knex: Timeout acquiring a connection. The pool is probably full.");
+    err.name = "KnexTimeoutError";
+
+    expectRetry(err);
+  });
+
+  it("should keep a RetryError that wraps nothing or a temporary error", () => {
+    const bare = new RetryError();
+    const temporary = new RetryError(new TimeoutError(url, 10_000));
+    const nested = new RetryError(new RetryError(new TimeoutError(url, 10_000)));
+
+    expect(toRetryable(bare)).to.equal(bare);
+    expect(toRetryable(temporary)).to.equal(temporary);
+    expect(toRetryable(nested)).to.equal(nested);
+  });
+
+  it("should unwrap a RetryError that wraps a permanent error", () => {
+    const permanent = new Error("profile incomplete");
+
+    expect(toRetryable(new RetryError(permanent))).to.equal(permanent);
+    expect(toRetryable(new RetryError(new RetryError(permanent)))).to.equal(permanent);
+  });
+
+  it("should not look inside an error's cause", () => {
+    expectUnchanged(Object.assign(new Error("payout failed"), { cause: new TimeoutError(url, 10_000) }));
+  });
+
+  it("should return anything it doesn't recognise unchanged", () => {
+    for (const err of [
+      new Error("boom"),
+      new TypeError("bug"),
+      { code: "ECONNRESET" },
+      "a string",
+      undefined,
+      null,
+      42
+    ]) {
+      expectUnchanged(err);
+    }
+  });
+});

@@ -11,6 +11,7 @@ export * from "./logging/logger";
 export * from "./logging/serializers";
 export * from "./mq";
 export { ExitError, RetryError, retryOnError, retryOnRequest } from "./retry";
+export { toRetryable } from "./retryable";
 export * from "./tokens/redis.store";
 export * from "./tokens/store";
 export * from "./tracing";
