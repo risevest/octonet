@@ -22,6 +22,7 @@ const transientPostgresCodes = new Set([
   "40001",
   "40P01",
   "57P01",
+  "57P02",
   "57P03",
   "53300",
   "08000",

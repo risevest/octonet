@@ -114,7 +114,7 @@ describe("toRetryable", () => {
   });
 
   it("should retry while Postgres restarts or runs out of connections", () => {
-    for (const code of ["57P01", "57P03", "53300", "08000", "08001", "08003", "08006"]) {
+    for (const code of ["57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006"]) {
       expectRetry(postgresError(code));
     }
   });
