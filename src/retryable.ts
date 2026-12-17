@@ -95,9 +95,10 @@ function isTransientStatus(status: number): boolean {
   return status >= INTERNAL_SERVER_ERROR || status === REQUEST_TIMEOUT || status === TOO_MANY_REQUESTS;
 }
 
-// only pg's plain Error counts; knex prefixes the message with "<sql> - "
+// only pg's plain Error counts; knex prefixes the message with "<sql> - ".
+// Not during COMMIT: like 08007, the transaction may have committed
 function isPgConnectionLost(err: unknown): boolean {
-  if (!(err instanceof Error) || err.constructor !== Error) {
+  if (!(err instanceof Error) || err.constructor !== Error || /^COMMIT\b/i.test(err.message)) {
     return false;
   }
 

@@ -131,6 +131,12 @@ describe("toRetryable", () => {
     expectRetry(new Error("select 1 - Connection terminated unexpectedly"));
   });
 
+  it("should not retry when the Postgres connection drops during COMMIT", () => {
+    expectUnchanged(new Error("COMMIT; - Connection terminated unexpectedly"));
+    expectUnchanged(new Error("COMMIT; - Connection terminated"));
+    expectUnchanged(new Error("commit - Connection terminated unexpectedly"));
+  });
+
   it("should not retry an error that only resembles a dropped connection", () => {
     expectUnchanged(new Error("Connection terminated by the provider"));
     expectUnchanged(new Error("select 1 - Connection terminated early"));
