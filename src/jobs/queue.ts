@@ -243,6 +243,7 @@ export class RedisQueue<T> {
    * @param logger optional logger for tracking jobs
    * @param parallelism how many workers should handle the jobs at any given time
    * @param counts updated as each item finishes, so callers keep the counts if a Redis call fails midway
+   * @param signal once aborted, no new item is taken and the items in progress finish
    * @returns how many items this worker processed and how many failed
    */
   async work(
@@ -250,7 +251,8 @@ export class RedisQueue<T> {
     logger?: Logger,
     parallelism = 1,
     counts: ItemCounts = { success: 0, failed: 0, retried: 0 },
-    onItem?: (outcome: keyof ItemCounts) => void
+    onItem?: (outcome: keyof ItemCounts) => void,
+    signal?: AbortSignal
   ): Promise<ItemCounts> {
     await retryOnRequest(JOB_POLL_RETRIES, JOB_POLL_TIMEOUT, async (attempt: number) => {
       try {
@@ -259,7 +261,7 @@ export class RedisQueue<T> {
         const work = Array.from({ length: parallelism }).map(async () => {
           while (true) {
             const bkpKey = backupKey();
-            const data = await this.redis.lpop(this.name);
+            const data = signal?.aborted ? null : await this.redis.lpop(this.name);
             if (!data) {
               throw new RetryError();
             }
@@ -273,7 +275,7 @@ export class RedisQueue<T> {
         const errors = await Promise.all(work.map(w => w.catch(err => err)));
         throw errors.find(err => !(err instanceof RetryError)) ?? errors[0];
       } catch (error) {
-        if (error instanceof RetryError && attempt >= JOB_POLL_RETRIES) {
+        if (error instanceof RetryError && (attempt >= JOB_POLL_RETRIES || signal?.aborted)) {
           return;
         }
 
@@ -291,16 +293,18 @@ export class RedisQueue<T> {
    * @param f function works on each item
    * @param logger optional logger for tracking jobs
    * @param counts updated as each item finishes, so callers keep the counts if a Redis call fails midway
+   * @param signal once aborted, no new item is taken and the item in progress finishes
    * @returns the counts object, updated with the outcome of each item this call worked
    */
   async workDue(
     f: (t: T, attempt: number) => Promise<void>,
     logger?: Logger,
-    counts: ItemCounts = { success: 0, failed: 0, retried: 0 }
+    counts: ItemCounts = { success: 0, failed: 0, retried: 0 },
+    signal?: AbortSignal
   ): Promise<ItemCounts> {
     const handler = this.handlerFor(f, logger);
 
-    while (true) {
+    while (!signal?.aborted) {
       const popped = await this.redis.eval(POP_DUE, 2, this.retrySet, this.deadLetterHash, Date.now());
       if (!popped) {
         return counts;
@@ -309,6 +313,8 @@ export class RedisQueue<T> {
       const { id, attempt, item } = JSON.parse(popped as string);
       await this.processItem(handler, item, id, attempt, counts, undefined, logger);
     }
+
+    return counts;
   }
 
   private handlerFor(f: (t: T, attempt: number) => Promise<void>, logger?: Logger): Function {
