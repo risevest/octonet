@@ -1966,7 +1966,7 @@ describe("JobRunner#start", () => {
     await runner.start(redis, logger);
     const close = sinon.spy(JobTelemetry.prototype, "close");
 
-    runner.stop();
+    await runner.stop();
 
     expect(close.calledOnce).to.be.true;
   });
@@ -1981,5 +1981,88 @@ describe("JobRunner#start", () => {
 
     const after = (await collect(global.reader))("job.items", { job_name: name, outcome: "success" })[0].value;
     expect(after - before).to.eq(items.length);
+  });
+});
+
+describe("JobRunner#stop", () => {
+  // the shared runner's data job with a handler that waits for release(), started on items queued
+  // after start, so start() does not wait for them
+  async function withSlowItems(
+    f: (slow: { handler: sinon.SinonSpy; job: Job<any>; release: () => void }) => Promise<void>
+  ) {
+    const job = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.data`);
+    const original = job.job;
+    let release: () => void;
+    const released = new Promise<void>(resolve => (release = resolve));
+    const handler = sinon.spy(() => released);
+    job.job = handler;
+
+    const callbacks: (() => Promise<void>)[] = [];
+    sinon.stub(cron, "schedule").callsFake((_expr: string, fn: any) => {
+      callbacks.push(fn);
+      return { stop: () => {} } as any;
+    });
+    try {
+      await runner.start(redis, logger);
+      await redis.rpush(job.name, ...multiply(3, (): string => JSON.stringify(faker.datatype.number())));
+      callbacks[(runner as any).jobs.indexOf(job)]();
+      while (handler.callCount === 0) {
+        await sleep(10);
+      }
+
+      await f({ handler, job, release });
+    } finally {
+      release();
+      await runner.stop();
+      sinon.restore();
+      job.job = original;
+    }
+  }
+
+  it("should resolve after the item in progress finishes, and take no new item", async () => {
+    await withSlowItems(async ({ handler, job, release }) => {
+      let resolved = false;
+      const stopped = runner.stop().then(() => (resolved = true));
+
+      await sleep(200);
+      expect(resolved).to.be.false;
+
+      release();
+      await stopped;
+      expect(handler.callCount).to.eq(1);
+      expect(await redis.llen(job.name)).to.eq(2);
+      expect(await redis.hlen(`${job.name}:dead-letter`)).to.eq(0);
+    });
+  });
+
+  it("should resolve at the deadline if the item in progress has not finished", async () => {
+    await withSlowItems(async ({ job }) => {
+      const start = Date.now();
+      await runner.stop({ deadline: "300ms" });
+
+      expect(Date.now() - start).to.be.within(250, 1000);
+      expect(await redis.hlen(`${job.name}:dead-letter`)).to.eq(1);
+    });
+  });
+
+  it("should resolve at once when nothing is in progress", async () => {
+    sinon.stub(cron, "schedule").returns({ stop: () => {} } as any);
+    try {
+      await runner.start(redis, logger);
+      const start = Date.now();
+      await runner.stop();
+
+      expect(Date.now() - start).to.be.below(100);
+    } finally {
+      sinon.restore();
+    }
+  });
+
+  it("should reject a deadline that is not a duration", async () => {
+    const err = await runner.stop({ deadline: "soon" }).catch((e: Error) => e);
+    expect(err)
+      .to.be.instanceOf(Error)
+      .with.property("message")
+      .that.match(/deadline must be a delay/);
   });
 });
