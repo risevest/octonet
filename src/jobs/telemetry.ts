@@ -1,5 +1,5 @@
 import { BatchObservableResult, Counter, Histogram, Meter, ObservableGauge, metrics } from "@opentelemetry/api";
-import parser from "cron-parser";
+import { CronExpression, CronExpressionParser } from "cron-parser";
 import { Redis } from "ioredis";
 import ms from "ms";
 
@@ -325,17 +325,17 @@ export function nextDueAfter(schedule: string, after: number): number | null {
 
   let from = new Date(after);
   for (let day = 0; day < MAX_DAYS; day++) {
-    let interval: parser.CronExpression;
+    let interval: CronExpression;
     try {
-      interval = parser.parseExpression(fields, { currentDate: from });
+      interval = CronExpressionParser.parse(fields, { currentDate: from });
     } catch (err) {
       return null;
     }
 
     const next = interval.next().toDate();
     // cron-parser runs when either day field matches, node-cron only when both do
-    const days = new Set<number | string>(interval.fields.dayOfMonth);
-    const weekdays = new Set<number>(interval.fields.dayOfWeek.map(d => d % 7));
+    const days = new Set<number | string>(interval.fields.dayOfMonth.values);
+    const weekdays = new Set<number>(interval.fields.dayOfWeek.values.map(d => Number(d) % 7));
     if (days.has(next.getDate()) && weekdays.has(next.getDay())) {
       return next.getTime();
     }
