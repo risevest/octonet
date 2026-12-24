@@ -5,7 +5,7 @@ import { Channel } from "amqplib";
 import crypto from "crypto";
 import { dateReviver } from "../src/strings";
 import ms from "ms";
-import parser from "cron-parser";
+import { CronExpressionParser } from "cron-parser";
 import { promisify } from "util";
 
 let sinonClock: SinonFakeTimers | null;
@@ -110,7 +110,7 @@ export async function withTimePaused(f: (j: JumpFn) => Promise<void>) {
  */
 export function jumpBy(cronExpr: string, extra = "1m") {
   const gap = ms("1m");
-  const interval = parser.parseExpression(cronExpr);
+  const interval = CronExpressionParser.parse(cronExpr);
   const nextExec = interval.next().toDate();
   const preface = new Date(nextExec.getTime() - gap);
 
