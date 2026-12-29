@@ -90,6 +90,8 @@ describe("Decorators#job validation", () => {
     ["a delay does not parse", { retry: { backoff: ["10s", "soon"] } }],
     ["a delay is negative", { retry: { backoff: ["-5s"] } }],
     ["backoff is not a list", { retry: { backoff: "10s" as any } }],
+    ["backoff has empty slots", { retry: { backoff: new Array<string>(2) } }],
+    ["backoff has a slot that is not a string", { retry: { backoff: ["10s", undefined as any] } }],
     ["retries is negative", { retries: -1 }],
     ["retries is a fraction", { retries: 1.5 }],
     ["timeout does not parse", { retries: 1, timeout: "soon" }],

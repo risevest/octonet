@@ -85,7 +85,9 @@ export function resolveRetry(config: {
     if (!Array.isArray(backoff)) {
       throw new Error(`retry.backoff must be a list of delays like ["10s"], got ${JSON.stringify(backoff)}`);
     }
-    backoff.forEach(d => delayMs("retry.backoff", d));
+    for (const d of backoff) {
+      delayMs("retry.backoff", d);
+    }
 
     // copy, so no job can change the defaults or another job's list
     return { max_attempts, backoff: [...backoff] };
