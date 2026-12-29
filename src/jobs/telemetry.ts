@@ -6,7 +6,7 @@ import ms from "ms";
 import { Logger } from "../logging/logger";
 import { Job } from "./decorators";
 
-export const RUN_OUTCOMES = ["success", "failed", "query_failed", "partial", "abandoned"] as const;
+export const RUN_OUTCOMES = ["success", "failed", "query_failed", "partial", "abandoned", "retried"] as const;
 export type RunOutcome = (typeof RUN_OUTCOMES)[number];
 
 export interface ItemCounts {
@@ -166,6 +166,14 @@ export class JobTelemetry {
     if (previousUnfinished === 1) {
       this.runs.add(1, { job_name: name, outcome: "abandoned" });
     }
+  }
+
+  /**
+   * Count a pending run retry that the next scheduled run replaced before it was claimed.
+   * It should have run before that tick, so it counts as a failed run
+   */
+  async recordSuperseded(name: string) {
+    this.runs.add(1, { job_name: name, outcome: "failed" });
   }
 
   /**
