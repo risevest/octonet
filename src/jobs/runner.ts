@@ -255,7 +255,7 @@ async function workQueue<T>(
   telemetry?: JobTelemetry,
   run?: number | "first-item"
 ) {
-  const items: ItemCounts = { success: 0, failed: 0 };
+  const items: ItemCounts = { success: 0, failed: 0, retried: 0 };
   if (run !== "first-item" || !telemetry) {
     try {
       await queue.work(itemHandler(j, queue), logger, 1, items);
@@ -278,7 +278,7 @@ async function workQueue<T>(
     return j.job(item, itemInfo(j, queue, item, attempt));
   };
   const onItem = (outcome: keyof ItemCounts) => {
-    const counts = byRun.get(itemRun) ?? { success: 0, failed: 0 };
+    const counts = byRun.get(itemRun) ?? { success: 0, failed: 0, retried: 0 };
     counts[outcome]++;
     byRun.set(itemRun, counts);
     picked = false;

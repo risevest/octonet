@@ -12,6 +12,10 @@ export type RunOutcome = (typeof RUN_OUTCOMES)[number];
 export interface ItemCounts {
   success: number;
   failed: number;
+  /**
+   * items handed to the retry set to be worked again. Not recorded as a metric yet
+   */
+  retried: number;
 }
 
 export const DURATION_BUCKETS = [1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400];
@@ -141,7 +145,7 @@ export class JobTelemetry {
     for (const j of jobs) {
       RUN_OUTCOMES.forEach(outcome => this.runs.add(0, { job_name: j.name, outcome }));
       if (j.query) {
-        this.countItems(j.name, { success: 0, failed: 0 });
+        this.countItems(j.name, { success: 0, failed: 0, retried: 0 });
       }
     }
   }

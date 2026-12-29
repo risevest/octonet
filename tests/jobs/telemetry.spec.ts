@@ -470,7 +470,8 @@ describe("JobTelemetry", () => {
     const runCounts = () =>
       replicas.map(() => ({
         success: faker.datatype.number({ min: 0, max: 50 }),
-        failed: faker.datatype.number({ min: 0, max: 50 })
+        failed: faker.datatype.number({ min: 0, max: 50 }),
+        retried: 0
       }));
     const firstStart = faker.date.recent(2).getTime();
 
@@ -500,7 +501,8 @@ describe("JobTelemetry", () => {
     const telemetry = new JobTelemetry(redis, [j], logger, meter);
     const counts = () => ({
       success: faker.datatype.number({ min: 0, max: 50 }),
-      failed: faker.datatype.number({ min: 0, max: 50 })
+      failed: faker.datatype.number({ min: 0, max: 50 }),
+      retried: 0
     });
     const overrunStart = faker.date.recent(1).getTime();
     const replacementStart = overrunStart + ms(j.maxComputeTime) + faker.datatype.number({ min: 1, max: 60_000 });
@@ -529,7 +531,8 @@ describe("JobTelemetry", () => {
     const telemetry = new JobTelemetry(redis, [j], logger, meter);
     const counts = () => ({
       success: faker.datatype.number({ min: 0, max: 50 }),
-      failed: faker.datatype.number({ min: 0, max: 50 })
+      failed: faker.datatype.number({ min: 0, max: 50 }),
+      retried: 0
     });
     const previousStart = faker.date.recent(2).getTime();
     const lostStart = previousStart + ms(j.maxComputeTime) + faker.datatype.number({ min: 1, max: 60_000 });
@@ -553,7 +556,8 @@ describe("JobTelemetry", () => {
     const telemetry = new JobTelemetry(redis, [j], logger, meter);
     const counts = () => ({
       success: faker.datatype.number({ min: 0, max: 50 }),
-      failed: faker.datatype.number({ min: 0, max: 50 })
+      failed: faker.datatype.number({ min: 0, max: 50 }),
+      retried: 0
     });
     const start = faker.date.recent(1).getTime();
     const run = counts();

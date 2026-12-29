@@ -5,7 +5,15 @@ import sinon from "sinon";
 
 import { Logger } from "../src/logging/logger";
 import { defaultSerializers } from "../src/logging/serializers";
-import { ExitError, RetryError, retryOnError, retryOnRequest, retryTimeouts, wrapHandler } from "../src/retry";
+import {
+  ExitError,
+  RetryError,
+  retryDelay,
+  retryOnError,
+  retryOnRequest,
+  retryTimeouts,
+  wrapHandler
+} from "../src/retry";
 
 describe("retryTimeouts", () => {
   it("should generate timeouts of exponential distance", () => {
@@ -212,5 +220,25 @@ describe("wrapHandler", () => {
     expect(err.data).to.eq(arg);
     expect(err.err.name).to.eq("Error");
     expect(err.err.message).to.eq("internal error");
+  });
+});
+
+describe("retryDelay", () => {
+  const backoff = ["10s", "1m", "5m"];
+
+  it("should give the delay before the next attempt, from the failed attempt's number", () => {
+    // attempt 1 failed, so wait the first delay
+    expect(retryDelay(backoff, 1)).to.eq(10_000);
+    expect(retryDelay(backoff, 2)).to.eq(60_000);
+    expect(retryDelay(backoff, 3)).to.eq(300_000);
+  });
+
+  it("should reuse the last delay once the list runs out", () => {
+    expect(retryDelay(backoff, 4)).to.eq(300_000);
+    expect(retryDelay(backoff, 40)).to.eq(300_000);
+  });
+
+  it("should retry at once with an empty list", () => {
+    expect(retryDelay([], 1)).to.eq(0);
   });
 });
