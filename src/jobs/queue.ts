@@ -1,4 +1,13 @@
-import { RetryConfig, RetryError, delayMs, resolveRetry, retryDelay, retryOnRequest, takeLogged } from "../retry";
+import {
+  JobRetryConfig,
+  ResolvedRetry,
+  RetryError,
+  delayMs,
+  resolveRetry,
+  retryDelay,
+  retryOnRequest,
+  takeLogged
+} from "../retry";
 
 import { ItemCounts } from "./telemetry";
 import { Logger } from "../logging/logger";
@@ -102,7 +111,7 @@ export interface QueueOptions<T> {
    * items that throw `RetryError` are worked again from Redis under this policy. Missing
    * fields take the defaults
    */
-  retry: RetryConfig;
+  retry: JobRetryConfig;
   /**
    * names an item's unit of work. With it, an attempt holds a lease on `<name>:key:<key>` while it
    * runs, and another copy of the same key is deferred until the lease is released. It must return
@@ -122,7 +131,7 @@ export class RedisQueue<T> {
   private retrySet: string;
   private retries: number;
   private timeout: string;
-  private policy?: Required<RetryConfig>;
+  private policy?: ResolvedRetry;
   private keyOf?: (item: T) => string;
   private leaseTtl?: number;
 
@@ -336,9 +345,8 @@ export class RedisQueue<T> {
     }
 
     if (lease && !(await this.countFailureOnReject(counts, onItem, () => this.takeLease(lease)))) {
-      await this.countFailureOnReject(counts, onItem, () =>
-        this.scheduleRetry(field, data, attempt, Math.max(retryDelay(this.policy.backoff, 1), DEFER_FLOOR))
-      );
+      const deferral = Math.max(retryDelay(this.policy, 1), DEFER_FLOOR);
+      await this.countFailureOnReject(counts, onItem, () => this.scheduleRetry(field, data, attempt, deferral));
       return;
     }
 
@@ -429,7 +437,7 @@ export class RedisQueue<T> {
     } catch (err) {
       if (this.policy && err instanceof RetryError && attempt < this.policy.max_attempts) {
         const scheduled = await this.countFailureOnReject(counts, onItem, () =>
-          this.scheduleRetry(field, data, attempt + 1, retryDelay(this.policy.backoff, attempt))
+          this.scheduleRetry(field, data, attempt + 1, retryDelay(this.policy, attempt))
         );
 
         // an item taken out of dead-letter meanwhile, by requeue() or a recovery job, belongs to
