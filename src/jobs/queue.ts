@@ -1,4 +1,4 @@
-import { RetryConfig, RetryError, delayMs, resolveRetry, retryDelay, retryOnRequest } from "../retry";
+import { RetryConfig, RetryError, delayMs, resolveRetry, retryDelay, retryOnRequest, takeLogged } from "../retry";
 
 import { ItemCounts } from "./telemetry";
 import { Logger } from "../logging/logger";
@@ -22,6 +22,7 @@ function leaseToken() {
  * The lease on one unit of work, held by one attempt
  */
 interface Lease {
+  name: string;
   key: string;
   token: string;
 }
@@ -256,7 +257,7 @@ export class RedisQueue<T> {
 
             // backup the job item
             await this.redis.hset(this.deadLetterHash, bkpKey, data);
-            await this.processItem(handler, data, bkpKey, 1, counts, onItem);
+            await this.processItem(handler, data, bkpKey, 1, counts, onItem, logger);
           }
         });
 
@@ -297,13 +298,13 @@ export class RedisQueue<T> {
       }
 
       const { id, attempt, item } = JSON.parse(popped as string);
-      await this.processItem(handler, item, id, attempt, counts);
+      await this.processItem(handler, item, id, attempt, counts, undefined, logger);
     }
   }
 
   private handlerFor(f: (t: T, attempt: number) => Promise<void>, logger?: Logger): Function {
     if (logger) {
-      return wrapHandler(this.name, logger, f);
+      return wrapHandler(this.name, logger, f, !this.policy);
     }
 
     return (job: string, attempt: number) => f(JSON.parse(job), attempt);
@@ -322,7 +323,8 @@ export class RedisQueue<T> {
     field: string,
     attempt: number,
     counts: ItemCounts,
-    onItem?: (outcome: keyof ItemCounts) => void
+    onItem?: (outcome: keyof ItemCounts) => void,
+    logger?: Logger
   ) {
     let lease: Lease | undefined;
     try {
@@ -341,7 +343,8 @@ export class RedisQueue<T> {
     }
 
     try {
-      await this.runAttempt(handler, data, field, attempt, counts, onItem);
+      const log = logger && { logger: logger.child({ job_queue: this.name }), key: lease?.name };
+      await this.runAttempt(handler, data, field, attempt, counts, onItem, log);
     } finally {
       await this.releaseLease(lease);
     }
@@ -378,7 +381,7 @@ export class RedisQueue<T> {
       throw new Error(`the key of an item must be a non-empty string, got ${JSON.stringify(name)}`);
     }
 
-    return { key: `${this.name}:key:${name}`, token: leaseToken() };
+    return { name, key: `${this.name}:key:${name}`, token: leaseToken() };
   }
 
   /**
@@ -414,7 +417,8 @@ export class RedisQueue<T> {
     field: string,
     attempt: number,
     counts: ItemCounts,
-    onItem?: (outcome: keyof ItemCounts) => void
+    onItem?: (outcome: keyof ItemCounts) => void,
+    log?: AttemptLog
   ) {
     try {
       if (this.policy) {
@@ -433,12 +437,29 @@ export class RedisQueue<T> {
         if (scheduled) {
           counts.retried++;
           onItem?.("retried");
+          log?.logger.log("item will be retried", {
+            outcome: "retried",
+            key: log.key,
+            item_id: field,
+            attempt,
+            max_attempts: this.policy.max_attempts,
+            error: err.message
+          });
         }
         return;
       }
 
       counts.failed++;
       onItem?.("failed");
+      if (this.policy && log && !takeLogged(err)) {
+        log.logger.error(err instanceof Error ? err : new Error(String(err)), {
+          key: log.key,
+          item_id: field,
+          attempt,
+          max_attempts: this.policy.max_attempts,
+          data: JSON.parse(data, dateReviver)
+        });
+      }
       return;
     }
 
@@ -462,7 +483,10 @@ export class RedisQueue<T> {
   }
 }
 
-function wrapHandler(queue: string, logger: Logger, handler: Function) {
+/**
+ * Log an item as it is handed to the handler, and its failures too when `logFailures` is set
+ */
+function wrapHandler(queue: string, logger: Logger, handler: Function, logFailures: boolean) {
   const childLogger = logger.child({ job_queue: queue });
 
   return async function (msg: string, attempt: number) {
@@ -471,8 +495,17 @@ function wrapHandler(queue: string, logger: Logger, handler: Function) {
     try {
       await handler(data, attempt);
     } catch (err) {
-      childLogger.error(err, { data });
+      if (logFailures) {
+        childLogger.error(err, { data });
+      }
       throw err;
     }
   };
+}
+
+interface AttemptLog {
+  logger: Logger;
+  // what the item's key function named it, when the queue has one. A queue without a key
+  // logs items by their id too, which every attempt of an item shares
+  key?: string;
 }

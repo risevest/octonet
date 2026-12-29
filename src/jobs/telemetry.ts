@@ -4,6 +4,7 @@ import { Redis } from "ioredis";
 import ms from "ms";
 
 import { Logger } from "../logging/logger";
+import { retriesOn } from "../retry";
 import { Job } from "./decorators";
 
 export const RUN_OUTCOMES = ["success", "failed", "query_failed", "partial", "abandoned", "retried"] as const;
@@ -13,7 +14,7 @@ export interface ItemCounts {
   success: number;
   failed: number;
   /**
-   * items handed to the retry set to be worked again. Not recorded as a metric yet
+   * items handed to the retry set to be worked again
    */
   retried: number;
 }
@@ -26,7 +27,7 @@ if start and tonumber(start) >= tonumber(ARGV[1]) then
   return 0
 end
 local running = redis.call("HGET", KEYS[1], "running")
-redis.call("HSET", KEYS[1], "start", ARGV[1], "running", ARGV[1], "items_success", 0, "items_failed", 0)
+redis.call("HSET", KEYS[1], "start", ARGV[1], "running", ARGV[1], "items_success", 0, "items_failed", 0, "items_retried", 0)
 if running and running ~= "0" then
   return 1
 end
@@ -38,10 +39,11 @@ if start and tonumber(start) > tonumber(ARGV[1]) then
   return
 end
 if not start or tonumber(start) < tonumber(ARGV[1]) then
-  redis.call("HSET", KEYS[1], "start", ARGV[1], "items_success", 0, "items_failed", 0)
+  redis.call("HSET", KEYS[1], "start", ARGV[1], "items_success", 0, "items_failed", 0, "items_retried", 0)
 end
 redis.call("HINCRBY", KEYS[1], "items_success", ARGV[2])
-redis.call("HINCRBY", KEYS[1], "items_failed", ARGV[3])`;
+redis.call("HINCRBY", KEYS[1], "items_failed", ARGV[3])
+redis.call("HINCRBY", KEYS[1], "items_retried", ARGV[4])`;
 
 const RECORD_END = `
 local start = redis.call("HGET", KEYS[1], "start")
@@ -61,6 +63,14 @@ for i = 4, #ARGV do
 end
 return 1`;
 
+type Reply = [Error | null, unknown];
+
+// the commands queued for every job: its run state and the size of its dead-letter hash
+const STATE_COMMANDS = 2;
+// the commands queued besides for a job that retries: the size and the oldest entry of the retry
+// set, and the due time of the run's retry
+const RETRY_COMMANDS = 3;
+
 export class JobTelemetry {
   private runs: Counter;
   private items: Counter;
@@ -76,6 +86,9 @@ export class JobTelemetry {
   private runDurationsBucket: ObservableGauge;
   private maxComputeTime: ObservableGauge;
   private deadLetter: ObservableGauge;
+  private retryItems: ObservableGauge;
+  private retryOldestDue: ObservableGauge;
+  private retryMaxAttempts: ObservableGauge;
   private startedAt = Date.now();
   private observables: ObservableGauge[];
   private callback = (result: BatchObservableResult) => this.observe(result);
@@ -126,6 +139,16 @@ export class JobTelemetry {
     this.deadLetter = meter.createObservableGauge("job.dead_letter.items", {
       description: "Items in the dead-letter hash: failed items plus items being worked"
     });
+    this.retryItems = meter.createObservableGauge("job.retry.items", {
+      description: "Items waiting in the retry set to be worked again"
+    });
+    this.retryOldestDue = meter.createObservableGauge("job.retry.oldest_due.timestamp", {
+      unit: "s",
+      description: "When the oldest pending retry, of an item or a run, is due. 0 when none is pending"
+    });
+    this.retryMaxAttempts = meter.createObservableGauge("job.retry.max_attempts", {
+      description: "How many times the job's work is attempted before it is given up on. 1 when retries are off"
+    });
 
     this.observables = [
       this.lastStart,
@@ -138,7 +161,10 @@ export class JobTelemetry {
       this.runDurationsSum,
       this.runDurationsBucket,
       this.maxComputeTime,
-      this.deadLetter
+      this.deadLetter,
+      this.retryItems,
+      this.retryOldestDue,
+      this.retryMaxAttempts
     ];
     meter.addBatchObservableCallback(this.callback, this.observables);
 
@@ -217,7 +243,7 @@ export class JobTelemetry {
     if (run === undefined) {
       return;
     }
-    await this.redis.eval(RECORD_ITEMS, 1, stateKey(name), run, counts.success, counts.failed);
+    await this.redis.eval(RECORD_ITEMS, 1, stateKey(name), run, counts.success, counts.failed, counts.retried);
   }
 
   /**
@@ -231,11 +257,42 @@ export class JobTelemetry {
   private countItems(name: string, counts: ItemCounts) {
     this.items.add(counts.success, { job_name: name, outcome: "success" });
     this.items.add(counts.failed, { job_name: name, outcome: "failed" });
+    this.items.add(counts.retried, { job_name: name, outcome: "retried" });
+  }
+
+  /**
+   * Report the pending retries of a job that retries: the items in the retry set, and the earliest
+   * due time of the oldest item and of the run's retry, or 0 when none is pending
+   */
+  private observeRetries(
+    result: BatchObservableResult,
+    name: string,
+    [countErr, count]: Reply,
+    [oldestErr, oldest]: Reply,
+    [runErr, runDue]: Reply
+  ) {
+    const failure = countErr ?? oldestErr ?? runErr;
+    if (failure) {
+      this.logger.error(failure, { job_name: name });
+      return;
+    }
+
+    const due = [(oldest as string[])[1], runDue as string | null]
+      .filter((t): t is string => t !== undefined && t !== null)
+      .map(Number);
+    result.observe(this.retryItems, count as number, { job_name: name });
+    result.observe(this.retryOldestDue, due.length === 0 ? 0 : Math.min(...due) / 1000, { job_name: name });
   }
 
   private async observe(result: BatchObservableResult) {
     const pipeline = this.redis.pipeline();
+    // where each job's replies start, since a job that retries has more than other jobs
+    const layout: { at: number; retries: boolean }[] = [];
+    let queued = 0;
     for (const j of this.jobs) {
+      const retries = retriesOn(j.retry);
+      layout.push({ at: queued, retries });
+      queued += STATE_COMMANDS + (retries ? RETRY_COMMANDS : 0);
       pipeline.hmget(
         stateKey(j.name),
         "start",
@@ -244,14 +301,20 @@ export class JobTelemetry {
         "duration",
         "items_success",
         "items_failed",
+        "items_retried",
         "runs_done",
         "duration_total",
         ...DURATION_BUCKETS.map(le => `duration_le_${le}`)
       );
       pipeline.hlen(`${j.name}:dead-letter`);
+      if (retries) {
+        pipeline.zcard(`${j.name}:retry`);
+        pipeline.zrange(`${j.name}:retry`, 0, 0, "WITHSCORES");
+        pipeline.hget(`${j.name}:run-retry`, "due");
+      }
     }
 
-    let replies: [Error | null, unknown][];
+    let replies: Reply[];
     try {
       replies = await pipeline.exec();
     } catch (err) {
@@ -260,22 +323,40 @@ export class JobTelemetry {
     }
 
     this.jobs.forEach((j, i) => {
-      const [stateErr, state] = replies[i * 2];
-      const [deadErr, dead] = replies[i * 2 + 1];
+      const { at, retries } = layout[i];
+      const [stateErr, state] = replies[at];
+      const [deadErr, dead] = replies[at + 1];
+      const [countReply, oldestReply, runDueReply] = retries
+        ? replies.slice(at + STATE_COMMANDS, at + STATE_COMMANDS + RETRY_COMMANDS)
+        : [];
+      // a retry that cannot be read leaves the lock expiry alone
+      const pendingRunDue = runDueReply?.[1];
+      const runRetryDue = typeof pendingRunDue === "string" ? Number(pendingRunDue) : null;
       if (stateErr || deadErr) {
         this.logger.error(stateErr ?? deadErr, { job_name: j.name });
         return;
       }
 
-      const [start, success, running, duration, itemsSuccess, itemsFailed, runsDone, durationTotal, ...buckets] = (
-        state as (string | null)[]
-      ).map(v => (v === null ? null : Number(v)));
+      const [
+        start,
+        success,
+        running,
+        duration,
+        itemsSuccess,
+        itemsFailed,
+        itemsRetried,
+        runsDone,
+        durationTotal,
+        ...buckets
+      ] = (state as (string | null)[]).map(v => (v === null ? null : Number(v)));
       const attrs = { job_name: j.name };
       const lastStart = start ?? this.startedAt;
 
       result.observe(this.lastStart, lastStart / 1000, attrs);
-      // runJob never releases the lock, so the next run can only start once it expires
-      const nextDue = nextDueAfter(j.schedule, start === null ? lastStart : start + ms(j.maxComputeTime) - 1);
+      // runJob never releases the lock, so the next run can only start once it expires. A run that
+      // is waiting to be retried cut its lock short, to the retry's due time
+      const lockExpiry = start === null ? null : Math.min(start + ms(j.maxComputeTime), runRetryDue ?? Infinity);
+      const nextDue = nextDueAfter(j.schedule, lockExpiry === null ? lastStart : lockExpiry - 1);
       if (nextDue !== null) {
         result.observe(this.nextDue, nextDue / 1000, attrs);
       }
@@ -296,9 +377,15 @@ export class JobTelemetry {
       if (j.query && itemsSuccess !== null) {
         result.observe(this.lastRunItems, itemsSuccess, { ...attrs, outcome: "success" });
         result.observe(this.lastRunItems, itemsFailed ?? 0, { ...attrs, outcome: "failed" });
+        result.observe(this.lastRunItems, itemsRetried ?? 0, { ...attrs, outcome: "retried" });
       }
       if (j.query) {
         result.observe(this.deadLetter, dead as number, attrs);
+      }
+
+      result.observe(this.retryMaxAttempts, j.retry.max_attempts, attrs);
+      if (retries) {
+        this.observeRetries(result, j.name, countReply, oldestReply, runDueReply);
       }
     });
   }
