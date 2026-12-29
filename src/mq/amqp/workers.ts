@@ -3,7 +3,7 @@ import { Container } from "inversify";
 import ms from "ms";
 
 import { Logger } from "../../logging/logger";
-import { RetryError } from "../../retry";
+import { RetryConfig, RetryError } from "../../retry";
 import { dateReviver } from "../../strings";
 import { groupDecorator, handlerDecorator, parseHandlers } from "../decorators";
 import { DeliveryInfo, collapse } from "../handlers";
@@ -33,21 +33,7 @@ export const worker = groupDecorator(groupKey);
  */
 export const command = handlerDecorator(handlerKey);
 
-/**
- * Configuration for retrying jobs whose handlers throw `RetryError`
- */
-export interface RetryConfig {
-  /**
-   * maximum number of times a job is run before it is moved to its `_DEAD` queue.
-   * Defaults to 5
-   */
-  max_attempts?: number;
-  /**
-   * delays in `ms` format before each rerun of the job. The last delay is reused
-   * once the list runs out. Defaults to ["10s", "1m", "5m", "15m"]
-   */
-  backoff?: string[];
-}
+export { RetryConfig };
 
 /**
  * Link workers and their corresponding commands to rabbitmq.

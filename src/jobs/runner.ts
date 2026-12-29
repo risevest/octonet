@@ -1,4 +1,4 @@
-import { ExitError, RetryError, retryOnRequest, wrapHandler } from "../retry";
+import { ExitError, JobInfo, RetryError, retryOnRequest, wrapHandler } from "../retry";
 import { ItemCounts, JobTelemetry, RunOutcome } from "./telemetry";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { Job, getJobs } from "./decorators";
@@ -139,6 +139,7 @@ export async function releaseLock(redis: Redis, group: string, owner: string): P
 export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger: Logger, telemetry?: JobTelemetry) {
   const ownsLock = await acquireLock(redis, j.name, lockID, j.maxComputeTime);
   const queue = new RedisQueue(j.name, redis, j.retries, j.timeout);
+  const scheduledAt = new Date(Math.floor(Date.now() / 1000) * 1000);
 
   if (!ownsLock) {
     await workQueue(queue, j, logger, telemetry, "first-item");
@@ -156,9 +157,9 @@ export async function runJob<T>(redis: Redis, lockID: string, j: Job<T>, logger:
 
     try {
       if (j.query) {
-        result = await runQuery(j, queue, logger, telemetry, startedAt);
+        result = await runQuery(j, queue, scheduledAt, logger, telemetry, startedAt);
       } else {
-        await retryOnRequest(j.retries, j.timeout, () => j.job());
+        await retryOnRequest(j.retries, j.timeout, attempt => j.job(undefined, runInfo(j, scheduledAt, attempt)));
         result = { outcome: "success" };
       }
     } catch (err) {
@@ -203,6 +204,7 @@ type RunResult =
 async function runQuery<T>(
   j: Job<T>,
   queue: RedisQueue<T>,
+  scheduledAt: Date,
   logger: Logger,
   telemetry?: JobTelemetry,
   runStart?: number
@@ -214,7 +216,7 @@ async function runQuery<T>(
   } else {
     let source: T[] | AsyncGenerator<T[]>;
     try {
-      source = await j.query();
+      source = await j.query(runInfo(j, scheduledAt, 1));
     } catch (err) {
       error = unwrap(err);
     }
@@ -256,7 +258,7 @@ async function workQueue<T>(
   const items: ItemCounts = { success: 0, failed: 0 };
   if (run !== "first-item" || !telemetry) {
     try {
-      await queue.work(j.job, logger, 1, items);
+      await queue.work(itemHandler(j, queue), logger, 1, items);
     } finally {
       await telemetry
         ?.recordItems(j.name, items, run === "first-item" ? undefined : run)
@@ -268,12 +270,12 @@ async function workQueue<T>(
   const byRun = new Map<number | undefined, ItemCounts>();
   let itemRun: number | undefined;
   let picked = false;
-  const handler = async (item: T) => {
+  const handler = async (item: T, attempt: number) => {
     if (!picked) {
       picked = true;
       itemRun = await telemetry.latestStart(j.name).catch((): undefined => undefined);
     }
-    return j.job(item);
+    return j.job(item, itemInfo(j, queue, item, attempt));
   };
   const onItem = (outcome: keyof ItemCounts) => {
     const counts = byRun.get(itemRun) ?? { success: 0, failed: 0 };
@@ -289,6 +291,35 @@ async function workQueue<T>(
     }
   }
   return items;
+}
+
+/**
+ * What a run's handler and query are told about the attempt. The key is the tick it
+ * was scheduled at, so every attempt of one run shares it.
+ *
+ * `max_attempts` is what `retryOnRequest` runs from `retries`, not `j.retry`, which nothing
+ * executes yet. Switch it to `j.retry.max_attempts` when run retries land.
+ */
+function runInfo(j: Job<any>, scheduledAt: Date, attempt: number): JobInfo {
+  return {
+    job_name: j.name,
+    key: scheduledAt.toISOString(),
+    attempt,
+    max_attempts: (j.retries ?? 0) + 1,
+    scheduled_at: scheduledAt
+  };
+}
+
+/**
+ * What an item's handler is told about the attempt. Items carry no `scheduled_at`.
+ * `max_attempts` is the queue's own limit, for the same reason as `runInfo`.
+ */
+function itemInfo<T>(j: Job<T>, queue: RedisQueue<T>, item: T, attempt: number): JobInfo {
+  return { job_name: j.name, key: j.key?.(item), attempt, max_attempts: queue.maxAttempts };
+}
+
+function itemHandler<T>(j: Job<T>, queue: RedisQueue<T>) {
+  return (item: T, attempt: number) => j.job(item, itemInfo(j, queue, item, attempt));
 }
 
 /**

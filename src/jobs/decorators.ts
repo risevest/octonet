@@ -3,6 +3,7 @@ import { keyBy } from "lodash";
 import nodecron from "node-cron";
 
 import { collectMetadata } from "../mq/decorators";
+import { JobInfo, RetryConfig, resolveRetry } from "../retry";
 
 export interface CronMetadata {
   name: string;
@@ -22,12 +23,25 @@ export interface JobMetadata extends JobConfig {
 
 export interface JobConfig {
   /**
-   * number of times to retry a job. set to 0 to not
-   * retry
+   * how often a failed run or item is attempted and how long to wait between
+   * attempts. When set it takes the place of `retries` and `timeout`, which are
+   * what runs and items are still retried from until the retry set lands. Handlers are
+   * told the attempts that actually run
+   */
+  retry?: RetryConfig;
+  /**
+   * names the unit of work for a query item so it can be told apart across attempts.
+   * Required when a job with a query sets `retry`, and not allowed on a job without a query
+   */
+  key?: (item: any) => string;
+  /**
+   * alias of `retry.max_attempts - 1`, used when `retry` is not set. number of
+   * times to retry a job. set to 0 to not retry
    */
   retries?: number;
   /**
-   * minimum amount of time to wait between retries.
+   * alias of the first delay in `retry.backoff`, used when `retry` is not set. minimum
+   * amount of time to wait between retries, doubling on each retry.
    */
   timeout?: string;
   /**
@@ -40,8 +54,13 @@ export interface JobConfig {
 export interface Job<T> extends JobConfig {
   name: string;
   schedule: string;
-  query?(): Promise<T[]>;
-  job(t?: T): Promise<void>;
+  /**
+   * the retry policy resolved from `retry`, or from `retries` and `timeout`. Nothing
+   * executes it yet; runs and items still retry from `retries` and `timeout`
+   */
+  retry: Required<RetryConfig>;
+  query?(info?: JobInfo): Promise<T[]>;
+  job(t?: T, info?: JobInfo): Promise<void>;
 }
 
 const queryKey = Symbol.for("cron.job.query");
@@ -125,6 +144,9 @@ export function job(name: string, schedule: string, config?: JobConfig): MethodD
     throw new Error(`${schedule} is not a valid cron expression`);
   }
 
+  // fail at boot on a bad policy, not at the first retry
+  resolveRetry(config ?? {});
+
   return function (prototype: any, method: string, _desc: PropertyDescriptor) {
     let jobs: JobMetadata[] = [];
     if (!Reflect.hasMetadata(jobKey, prototype.constructor)) {
@@ -152,16 +174,25 @@ export function getJobs(container: Container) {
     const queryMap = keyBy(queryMetadata, "name");
 
     const jobMetadata = collectMetadata<JobMetadata[]>(jobKey, group.constructor);
-    jobMetadata.forEach(({ method, name, schedule, retries, timeout, maxComputeTime }) => {
+    jobMetadata.forEach(({ method, name, schedule, retries, timeout, maxComputeTime, retry, key }) => {
       const instance = container.getNamed<any>(cronInstanceKey, group.name);
       const possibleQuery = queryMap[name];
       const queryFn = !!possibleQuery ? instance[possibleQuery.method].bind(instance) : undefined;
+
+      if (retry && queryFn && !key) {
+        throw new Error(`job ${group.name}.${name} has a query and sets retry, so it must set key`);
+      }
+      if (key && !queryFn) {
+        throw new Error(`job ${group.name}.${name} has no query, so it cannot set key`);
+      }
 
       jobs.push({
         schedule,
         retries,
         timeout,
         maxComputeTime,
+        key,
+        retry: resolveRetry({ retry, retries, timeout }),
         name: `${group.name.toLowerCase()}.${name}`,
         query: queryFn,
         job: instance[method].bind(instance)

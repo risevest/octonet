@@ -35,6 +35,21 @@ export class CronGroup {
     dataSpy(num);
   }
 
+  @daily("plain")
+  async plainJob() {}
+
+  @daily("override", { retries: 2, timeout: "5s", retry: { max_attempts: 3, backoff: ["1s", "2s"] } })
+  async overrideJob() {}
+
+  @daily("partial", { retry: { max_attempts: 2 } })
+  async partialJob() {}
+
+  @daily("default_policy", { retry: {} })
+  async defaultPolicyJob() {}
+
+  @daily("unset_fields", { retry: { max_attempts: undefined, backoff: undefined } })
+  async unsetFieldsJob() {}
+
   @query("data_clone")
   async generateDataClone() {
     return [1, 2, 3, 4];
