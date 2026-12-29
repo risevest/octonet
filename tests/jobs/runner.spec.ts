@@ -234,7 +234,7 @@ describe("runJob", () => {
       expect(handler.firstCall.args[1]).to.include({ attempt: 1, max_attempts: 5 });
     });
 
-    it("should report the queue's default attempts for items when retries is unset", async () => {
+    it("should run an item once when retries is unset, as the policy of one attempt says", async () => {
       const seen: any[] = [];
       const j = randomJob({
         retries: undefined,
@@ -248,8 +248,27 @@ describe("runJob", () => {
 
       await runJob(redis, faker.datatype.uuid(), j, logger);
 
-      expect(seen.map(i => i.attempt)).to.deep.eq([1, 2, 3, 4]);
-      seen.forEach(i => expect(i.max_attempts).to.eq(4));
+      expect(seen.map(i => i.attempt)).to.deep.eq([1]);
+      expect(seen[0].max_attempts).to.eq(1);
+    });
+
+    it("should run an item once when retry allows one attempt, whatever retries is still set to", async () => {
+      const seen: any[] = [];
+      const j = randomJob({
+        retry: { max_attempts: 1, backoff: [] },
+        retries: 3,
+        timeout: "1ms",
+        query: async () => [1],
+        job: async (_item, info) => {
+          seen.push(info);
+          throw new RetryError();
+        }
+      });
+
+      await runJob(redis, faker.datatype.uuid(), j, logger);
+
+      expect(seen.map(i => i.attempt)).to.deep.eq([1]);
+      expect(seen[0].max_attempts).to.eq(1);
     });
   });
 

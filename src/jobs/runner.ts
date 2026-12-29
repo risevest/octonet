@@ -274,12 +274,12 @@ function retriesRuns(j: Job<unknown>) {
 
 /**
  * The queue a job's items are kept in. A job that retries gets its items retried from Redis
- * under its policy, with a lease on each item's key as long as the job's compute time. Any other
- * job keeps retrying items in-process from `retries` and `timeout`
+ * under its policy, with a lease on each item's key as long as the job's compute time. A job with
+ * one attempt runs each item once: its policy says so, whatever `retries` and `timeout` are left at
  */
 function queueFor<T>(j: Job<T>, redis: Redis) {
   if (!retriesRuns(j)) {
-    return new RedisQueue<T>(j.name, redis, j.retries, j.timeout);
+    return new RedisQueue<T>(j.name, redis, 0);
   }
 
   return new RedisQueue<T>(j.name, redis, { retry: j.retry, key: j.key, lease: j.maxComputeTime });
