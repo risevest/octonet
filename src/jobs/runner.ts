@@ -183,7 +183,7 @@ export class JobRunner {
    */
   async stop(job: string): Promise<void>;
   async stop(jobOrOptions?: string | StopOptions) {
-    if (typeof jobOrOptions === "string") {
+    if (typeof jobOrOptions === "string" && jobOrOptions) {
       const found = this.jobs.find(j => j.name === jobOrOptions);
       if (!found) {
         return;
@@ -194,18 +194,20 @@ export class JobRunner {
       return;
     }
 
-    const deadline = delayMs("deadline", jobOrOptions?.deadline ?? DEFAULT_STOP_DEADLINE);
+    const options = typeof jobOrOptions === "string" ? undefined : jobOrOptions;
     const telemetry = this.telemetry;
     this.stopping.abort();
     clearInterval(this.poller);
     this.jobs.forEach(j => j.task?.stop());
 
     let timer: NodeJS.Timeout;
-    const expired = new Promise<void>(resolve => {
-      timer = setTimeout(resolve, deadline);
-      timer.unref?.();
-    });
     try {
+      // checked after stopping, so a bad deadline does not leave the schedules running
+      const deadline = stopDeadline(options?.deadline);
+      const expired = new Promise<void>(resolve => {
+        timer = setTimeout(resolve, deadline);
+        timer.unref?.();
+      });
       await Promise.race([Promise.allSettled(this.inProgress), expired]);
     } finally {
       clearTimeout(timer);
@@ -324,6 +326,18 @@ function pollInterval(value?: string) {
 }
 
 /**
+ * Work out how long to wait on `stop()`, throwing when a timer cannot hold it
+ */
+function stopDeadline(value = DEFAULT_STOP_DEADLINE) {
+  const deadline = delayMs("deadline", value);
+  if (deadline > MAX_TIMER_DELAY) {
+    throw new Error(`deadline must be at most ${MAX_TIMER_DELAY}ms, got ${JSON.stringify(value)}`);
+  }
+
+  return deadline;
+}
+
+/**
  * The queue a job's items are kept in. A job that retries gets its items retried from Redis
  * under its policy, with a lease on each item's key as long as the job's compute time. A job with
  * one attempt runs each item once: its policy says so, whatever `retries` and `timeout` are left at
@@ -405,7 +419,8 @@ export async function claimRunRetry<T>(
 ) {
   const token = `${lockID}:${uuid()}`;
   const pendingTick = await redis.hget(runRetryKey(j), "scheduled_at");
-  if (pendingTick === null) {
+  // a runner that is stopping leaves the retry for another replica
+  if (pendingTick === null || signal?.aborted) {
     return false;
   }
 
@@ -605,6 +620,10 @@ async function runQuery<T>(
   let retry: RetryError | undefined;
   if ((await queue.length()) > 0) {
     logger.log("queue not empty, working remaining items without running the query", { job_name: j.name });
+  } else if (signal?.aborted) {
+    // asks for a retry, so a job with retries on runs this tick on another replica
+    error = new Error("the runner stopped before the query ran");
+    retry = new RetryError(error);
   } else {
     let source: T[] | AsyncGenerator<T[]>;
     try {
@@ -636,7 +655,8 @@ async function runQuery<T>(
   if (error) {
     return { outcome: "partial", error };
   }
-  return { outcome: items.failed > 0 ? "partial" : "success" };
+  const cutShort = signal?.aborted && (await queue.length()) > 0;
+  return { outcome: items.failed > 0 || cutShort ? "partial" : "success" };
 }
 
 /**

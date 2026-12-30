@@ -434,6 +434,35 @@ describe("RedisQueue retrying from Redis", () => {
       expect(await redis.zcard(retrySet)).to.eq(1);
     });
 
+    it("should take no due item once the signal is aborted", async () => {
+      await scheduleRetries([1, 2], "1ms");
+      await sleep(20);
+      const handler = sinon.stub().resolves();
+
+      const counts = await retryQueue.workDue(handler, undefined, undefined, AbortSignal.abort());
+
+      expect(handler.callCount).to.eq(0);
+      expect(counts).to.deep.eq({ success: 0, failed: 0, retried: 0 });
+      expect(await redis.zcard(retrySet)).to.eq(2);
+    });
+
+    it("should finish the item in progress when aborted, and leave the other due items", async () => {
+      await scheduleRetries([1, 2, 3], "1ms");
+      await sleep(20);
+      const stopping = new AbortController();
+      const handler = sinon.spy(async () => {
+        stopping.abort();
+        await sleep(50);
+      });
+
+      const counts = await retryQueue.workDue(handler, undefined, undefined, stopping.signal);
+
+      expect(handler.callCount).to.eq(1);
+      expect(counts).to.deep.eq({ success: 1, failed: 0, retried: 0 });
+      expect(await redis.zcard(retrySet)).to.eq(2);
+      expect(await redis.hlen(deadLetter)).to.eq(0);
+    });
+
     it("should never give one due item to two concurrent callers", async () => {
       const other = new Redis(redisURL);
       try {

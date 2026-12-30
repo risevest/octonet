@@ -1547,6 +1547,27 @@ describe("JobRunner#start", () => {
         }
       }
 
+      it("should be waited for by stop(), which leaves the other due items", async () => {
+        await withRetriedItems(3, async ({ handler, job, tickPoll }) => {
+          let release: () => void;
+          handler.onCall(3).returns(new Promise<void>(resolve => (release = resolve)));
+          await tickPoll();
+          await settle();
+          expect(handler.callCount).to.eq(4);
+
+          let resolved = false;
+          const stopped = runner.stop().then(() => (resolved = true));
+          await sleep(200);
+          expect(resolved).to.be.false;
+
+          release();
+          await stopped;
+          expect(handler.callCount).to.eq(4);
+          expect(await redis.zcard(`${job.name}:retry`)).to.eq(2);
+          expect(await redis.hlen(`${job.name}:dead-letter`)).to.eq(0);
+        });
+      });
+
       it("should work due items as their next attempt and count them", async () => {
         await withRetriedItems(1, async ({ handler, job, tickPoll }) => {
           const before = await itemsDone(job.name, "success");
@@ -2077,11 +2098,102 @@ describe("JobRunner#stop", () => {
     }
   });
 
-  it("should reject a deadline that is not a duration", async () => {
-    const err = await runner.stop({ deadline: "soon" }).catch((e: Error) => e);
-    expect(err)
-      .to.be.instanceOf(Error)
-      .with.property("message")
-      .that.match(/deadline must be a delay/);
+  it.each([
+    ["is not a duration", "soon", /deadline must be a delay/],
+    ["a timer cannot hold", "30d", /deadline must be at most/]
+  ])("should reject a deadline that %s, with the schedules already stopped", async (_name, deadline, message) => {
+    const stop = sinon.spy();
+    sinon.stub(cron, "schedule").returns({ stop } as any);
+    try {
+      await runner.start(redis, logger);
+      const err = await runner.stop({ deadline }).catch((e: Error) => e);
+
+      expect(err).to.be.instanceOf(Error).with.property("message").that.match(message);
+      expect(stop.callCount).to.eq((runner as any).jobs.length);
+    } finally {
+      sinon.restore();
+    }
+  });
+
+  it("should stop every job when the name is empty", async () => {
+    const stop = sinon.spy();
+    sinon.stub(cron, "schedule").returns({ stop } as any);
+    try {
+      await runner.start(redis, logger);
+      await runner.stop("");
+
+      expect(stop.callCount).to.eq((runner as any).jobs.length);
+    } finally {
+      sinon.restore();
+    }
+  });
+
+  describe("a run that is cut short", () => {
+    const outcomes = (log: sinon.SinonSpy) =>
+      log
+        .getCalls()
+        .filter(c => c.args[0] === "job finished")
+        .map(c => c.args[1].outcome);
+
+    function queryJob(over: Partial<Job<any>> = {}): Job<any> {
+      const job = (runner as any).jobs.find((x: Job<any>) => x.name === `${GROUP_NAME}.data`);
+      return { ...job, query: sinon.stub().resolves([1, 2, 3, 4]), job: sinon.stub().resolves(), ...over };
+    }
+
+    afterEach(() => sinon.restore());
+
+    it("should be recorded as partial when items are left", async () => {
+      const stopping = new AbortController();
+      const j = queryJob({ job: sinon.spy(async () => stopping.abort()) as any });
+      const log = sinon.spy(logger, "log");
+
+      await runJob(redis, "runner", j, logger, undefined, stopping.signal);
+
+      expect(outcomes(log)).to.deep.eq(["partial"]);
+      expect(await redis.llen(j.name)).to.eq(3);
+    });
+
+    it("should be recorded as a success when the last item was in progress", async () => {
+      const stopping = new AbortController();
+      const j = queryJob({
+        query: sinon.stub().resolves([1]),
+        job: sinon.spy(async () => stopping.abort()) as any
+      });
+      const log = sinon.spy(logger, "log");
+
+      await runJob(redis, "runner", j, logger, undefined, stopping.signal);
+
+      expect(outcomes(log)).to.deep.eq(["success"]);
+    });
+
+    it("should skip the query when already stopping, and fail when retries are off", async () => {
+      const j = queryJob({ retry: { max_attempts: 1, backoff: ["1s"], jitter: 0 } });
+      const log = sinon.spy(logger, "log");
+
+      const err = await runJob(redis, "runner", j, logger, undefined, AbortSignal.abort()).catch((e: Error) => e);
+
+      expect(err).to.be.instanceOf(Error);
+      expect((j.query as sinon.SinonStub).callCount).to.eq(0);
+      expect(outcomes(log)).to.deep.eq(["query_failed"]);
+    });
+
+    it("should skip the query when already stopping, and leave a retry when retries are on", async () => {
+      const j = queryJob({ retry: { max_attempts: 3, backoff: ["1s"], jitter: 0 } });
+      const log = sinon.spy(logger, "log");
+
+      await runJob(redis, "runner", j, logger, undefined, AbortSignal.abort()).catch(() => {});
+
+      expect((j.query as sinon.SinonStub).callCount).to.eq(0);
+      expect(outcomes(log)).to.deep.eq(["retried"]);
+      expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+    });
+
+    it("should leave a pending run retry unclaimed when already stopping", async () => {
+      const j = queryJob({ retry: { max_attempts: 3, backoff: ["1ms"], jitter: 0 } });
+      await redis.hset(`${j.name}:run-retry`, { attempt: 2, due: Date.now() - 1, scheduled_at: Date.now() - 1000 });
+
+      expect(await claimRunRetry(redis, "runner", j, logger, undefined, AbortSignal.abort())).to.be.false;
+      expect(await redis.exists(`${j.name}:run-retry`)).to.eq(1);
+    });
   });
 });
