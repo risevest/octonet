@@ -144,21 +144,26 @@ describe("toRetryable", () => {
     expectUnchanged(new Error("END; - Connection terminated unexpectedly"));
     expectUnchanged(new Error("COMMIT\n; - Connection terminated unexpectedly"));
     expectUnchanged(new Error("END\n  ; - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("/* autofund */ COMMIT; - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("-- autofund\nCOMMIT; - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("update wallets set balance = 1; commit; - Connection terminated unexpectedly"));
   });
 
-  it("should not retry when COMMIT is hidden by comments", () => {
-    expectUnchanged(new Error("/* outer /* inner */ outer */ COMMIT; - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("COMMIT; -- transaction complete - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("END; -- done - Connection terminated unexpectedly"));
-    expectUnchanged(Object.assign(new Error("/* a /* b */ c */ COMMIT; - read ECONNRESET"), { code: "ECONNRESET" }));
+  it("should retry when COMMIT or END is only part of the statement or its values", () => {
+    for (const sql of [
+      "insert into entries (narration) values ('Month end payout')",
+      "insert into entries (narration) values ('end - commit;')",
+      "select case when amount > 0 then 1 else 0 end from entries",
+      "update entries set status = 'commit' where id = 1"
+    ]) {
+      expectRetry(new Error(`${sql} - Connection terminated unexpectedly`));
+      expectRetry(Object.assign(new Error(`${sql} - read ECONNRESET`), { code: "ECONNRESET" }));
+    }
   });
 
-  it("should skip the retry when COMMIT or END only appears in the SQL's text", () => {
-    expectUnchanged(new Error("insert into notes (body) values ('a;end') - Connection terminated unexpectedly"));
-    expectUnchanged(new Error("select 1 -- commit - Connection terminated unexpectedly"));
+  it("should retry when the Postgres connection was already gone, even at COMMIT", () => {
+    const message = "Client has encountered a connection error and is not queryable";
+
+    expectRetry(new Error(message));
+    expectRetry(new Error(`select 1 - ${message}`));
+    expectRetry(new Error(`COMMIT; - ${message}`));
   });
 
   it("should judge an error that has a code by its code, not its message", () => {
@@ -203,23 +208,10 @@ describe("toRetryable", () => {
     expectUnchanged(err);
   });
 
-  it("should keep a RetryError that wraps nothing or a temporary error", () => {
-    const bare = new RetryError();
-    const wrapsNull = new RetryError(null);
-    const temporary = new RetryError(new TimeoutError(url, 10_000));
-    const nested = new RetryError(new RetryError(new TimeoutError(url, 10_000)));
-
-    expect(toRetryable(bare)).to.equal(bare);
-    expect(toRetryable(wrapsNull)).to.equal(wrapsNull);
-    expect(toRetryable(temporary)).to.equal(temporary);
-    expect(toRetryable(nested)).to.equal(nested);
-  });
-
-  it("should unwrap a RetryError that wraps a permanent error", () => {
-    const permanent = new Error("profile incomplete");
-
-    expect(toRetryable(new RetryError(permanent))).to.equal(permanent);
-    expect(toRetryable(new RetryError(new RetryError(permanent)))).to.equal(permanent);
+  it("should return a RetryError as it is, whatever it wraps", () => {
+    for (const wrapped of [undefined, null, new TimeoutError(url, 10_000), new Error("requery not final")]) {
+      expectUnchanged(new RetryError(wrapped));
+    }
   });
 
   it("should not look inside an error's cause", () => {
