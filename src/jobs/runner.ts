@@ -567,7 +567,8 @@ async function retryRun(
     const nextTick = nextDueAfter(j.schedule, info.scheduled_at.getTime());
     let delay = skipped ? 0 : retryDelay(j.retry, info.attempt);
     if (nextTick !== null) {
-      const window = nextTick - RETRY_POLL_INTERVAL - now;
+      // a skipped attempt costs nothing to put back, so it only has to come before the tick
+      const window = nextTick - (skipped ? 0 : RETRY_POLL_INTERVAL) - now;
       if ((skipped ? 0 : retryDelay({ ...j.retry, jitter: 0 }, info.attempt)) > window) {
         return { outcome: failed, error };
       }

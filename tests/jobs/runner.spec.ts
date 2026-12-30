@@ -2196,9 +2196,13 @@ describe("JobRunner#stop", () => {
       expect(await redis.exists(`${j.name}:run-retry`)).to.eq(1);
     });
 
-    it("should put back a last attempt claimed just before stopping, for another replica to run", async () => {
-      const j = queryJob({ retry: { max_attempts: 3, backoff: ["1h"], jitter: 0 } });
-      const scheduledAt = Date.now() - 1000;
+    it.each([
+      ["long before the next tick", "0 * * * *"],
+      ["less than a poll before the next tick", "* * * * *"]
+    ])("should put back a last attempt claimed %s, for another replica to run", async (_name, schedule) => {
+      sinon.useFakeTimers({ now: new Date("2026-03-10T12:00:57.000Z"), toFake: ["Date"] });
+      const j = queryJob({ schedule, retry: { max_attempts: 3, backoff: ["1h"], jitter: 0 } });
+      const scheduledAt = new Date("2026-03-10T12:00:00.000Z").getTime();
       await redis.hset(`${j.name}:run-retry`, { attempt: 3, due: Date.now() - 1, scheduled_at: scheduledAt });
       const stopping = new AbortController();
       const evaluate = redis.eval.bind(redis) as (...args: any[]) => Promise<any>;
