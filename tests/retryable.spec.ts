@@ -72,6 +72,11 @@ describe("toRetryable", () => {
     expectUnchanged(new APIError(url, 505, {}));
   });
 
+  it("should only treat statuses up to 599 as server errors", () => {
+    expectRetry(responseError(599));
+    expectUnchanged(responseError(600));
+  });
+
   it("should retry a rate limit or a request timeout", () => {
     expectRetry(new APIError(url, 429, {}));
     expectRetry(new APIError(url, 408, {}));

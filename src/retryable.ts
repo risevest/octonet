@@ -107,7 +107,7 @@ function isTransient(err: unknown): err is Error {
 }
 
 function isTransientStatus(status: number): boolean {
-  if (status >= INTERNAL_SERVER_ERROR) {
+  if (status >= INTERNAL_SERVER_ERROR && status < 600) {
     return !permanentServerStatuses.has(status);
   }
 
