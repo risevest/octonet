@@ -63,11 +63,14 @@ Work: M1-8.
 
 `toRetryable(err)` turns temporary errors into `RetryError`. Jobs in all eight services need it, so octonet exports it. As built in #174, a temporary error is:
 
-- a network error or a timeout, including a Knex timeout;
-- HTTP 408, 429 and 5xx. Every other 4xx response stays permanent;
-- a Postgres error that means the statement did not take effect: a serialization failure, a deadlock, a server restart, too many connections, or a lost connection.
+- a network or DNS failure, or a request timeout;
+- HTTP 408, 429 and 5xx, except 501 and 505. Every other status stays permanent, including other 4xx responses and anything from 600 up;
+- a Postgres error that means the statement did not take effect: a serialization failure, a deadlock, a server restart, too many connections, or a lost connection;
+- a timeout getting a connection from the Knex pool. A Knex query timeout stays permanent, because the query may still commit.
 
-A connection lost during `COMMIT` is not temporary, because the transaction may have committed.
+A failure on the commit statement is not temporary, because the transaction may have committed. There are two exceptions: a commit that Postgres reports as rolled back (a serialization failure or a deadlock), and a commit that was never sent because the client had already lost its connection. The check recognises the bare `COMMIT;` that Knex sends. No service writes its own commit statement, so a commit written any other way is not recognised.
+
+A `RetryError` passed in is returned as it is, whatever it wraps, because the caller asked for that retry.
 
 RECON's helper in rise-moneyio (RECON M0-2, rise-moneyio#1330) uses the octonet export instead of keeping its own copy. This needs RECON's agreement, on the list above as well as on where the function lives.
 
