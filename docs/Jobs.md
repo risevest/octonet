@@ -284,19 +284,22 @@ Manually triggers a specific job.
 runner.run("notifications.send-daily");
 ```
 
-#### stop(job?: string)
+#### stop(options?: { deadline?: string }) / stop(job: string)
 
-Stops scheduled tasks. Optionally specify a job name to stop only that job.
+Stops every job, or only the one named. Stopping every job also waits for the items in progress to finish, up to `deadline` (20s by default), so `await` it before closing Redis or exiting.
 
 ```typescript
-// Stop all jobs
-runner.stop();
+// Stop all jobs and wait for the items in progress
+await runner.stop();
 
-// Stop specific job
-runner.stop("notifications.send-daily");
+// Wait for up to 25 seconds
+await runner.stop({ deadline: "25s" });
+
+// Stop specific job, without waiting for it
+await runner.stop("notifications.send-daily");
 ```
 
-**Note:** Jobs currently running will complete; only future schedules are cancelled.
+**Note:** No new item is started once every job is stopped. Items still queued stay in Redis for the next runner.
 
 ### Complete Example
 
@@ -319,9 +322,9 @@ await runner.start(redis, logger);
 await runner.run("my-jobs.cleanup");
 
 // Graceful shutdown
-process.on("SIGTERM", () => {
-  runner.stop();
-  redis.quit();
+process.on("SIGTERM", async () => {
+  await runner.stop();
+  await redis.quit();
 });
 ```
 
@@ -676,7 +679,7 @@ Always stop jobs gracefully:
 
 ```typescript
 const cleanup = async () => {
-  runner.stop(); // Stop scheduling new jobs
+  await runner.stop(); // Stop scheduling new jobs and wait for the items in progress
   await redis.quit(); // Close Redis connection
   process.exit(0);
 };
