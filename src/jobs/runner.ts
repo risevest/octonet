@@ -494,7 +494,9 @@ async function runOwned<T>(
     try {
       if (j.query) {
         const run = await runQuery(j, queue, info, logger, telemetry, startedAt, signal);
-        result = run.retry ? await retryRun(redis, logger, token, j, info, run.retry, "query_failed") : run;
+        result = run.retry
+          ? await retryRun(redis, logger, token, j, info, run.retry, "query_failed", run.skipped)
+          : run;
       } else {
         await j.job(undefined, info);
         result = { outcome: "success" };
@@ -546,6 +548,7 @@ async function runOwned<T>(
  * Decide what a run that threw becomes: a retry when it asked for one and has attempts left,
  * otherwise failed
  * @param failed how the run is recorded when it is not retried
+ * @param skipped the attempt never ran, so it is put back at the same number, due at once
  */
 async function retryRun(
   redis: Redis,
@@ -554,16 +557,18 @@ async function retryRun(
   j: Job<unknown>,
   info: JobInfo,
   err: unknown,
-  failed: "failed" | "query_failed"
+  failed: "failed" | "query_failed",
+  skipped = false
 ): Promise<RunResult> {
   const error = unwrap(err);
-  if (retriesOn(j.retry) && err instanceof RetryError && info.attempt < j.retry.max_attempts) {
+  const nextAttempt = skipped ? info.attempt : info.attempt + 1;
+  if (retriesOn(j.retry) && err instanceof RetryError && nextAttempt <= j.retry.max_attempts) {
     const now = Date.now();
     const nextTick = nextDueAfter(j.schedule, info.scheduled_at.getTime());
-    let delay = retryDelay(j.retry, info.attempt);
+    let delay = skipped ? 0 : retryDelay(j.retry, info.attempt);
     if (nextTick !== null) {
       const window = nextTick - RETRY_POLL_INTERVAL - now;
-      if (retryDelay({ ...j.retry, jitter: 0 }, info.attempt) > window) {
+      if ((skipped ? 0 : retryDelay({ ...j.retry, jitter: 0 }, info.attempt)) > window) {
         return { outcome: failed, error };
       }
       delay = Math.min(delay, window);
@@ -580,7 +585,7 @@ async function retryRun(
         `${j.name}:lock`,
         runRetryKey(j),
         token,
-        info.attempt + 1,
+        nextAttempt,
         due,
         info.scheduled_at.getTime(),
         delay
@@ -614,14 +619,16 @@ async function runQuery<T>(
   telemetry?: JobTelemetry,
   runStart?: number,
   signal?: AbortSignal
-): Promise<RunResult & { retry?: RetryError }> {
+): Promise<RunResult & { retry?: RetryError; skipped?: boolean }> {
   let queued = 0;
   let error: Error;
   let retry: RetryError | undefined;
+  let skipped = false;
   if ((await queue.length()) > 0) {
     logger.log("queue not empty, working remaining items without running the query", { job_name: j.name });
   } else if (signal?.aborted) {
-    // asks for a retry, so a job with retries on runs this tick on another replica
+    // with retries on, the attempt is put back for another replica to run
+    skipped = true;
     error = new Error("the runner stopped before the query ran");
     retry = new RetryError(error);
   } else {
@@ -647,7 +654,7 @@ async function runQuery<T>(
   }
 
   if (error && queued === 0) {
-    return { outcome: "query_failed", error, retry };
+    return { outcome: "query_failed", error, retry, skipped };
   }
 
   const items = await workQueue(queue, j, logger, telemetry, runStart, signal);

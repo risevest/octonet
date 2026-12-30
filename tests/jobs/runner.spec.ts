@@ -2185,7 +2185,7 @@ describe("JobRunner#stop", () => {
 
       expect((j.query as sinon.SinonStub).callCount).to.eq(0);
       expect(outcomes(log)).to.deep.eq(["retried"]);
-      expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("2");
+      expect(await redis.hget(`${j.name}:run-retry`, "attempt")).to.eq("1");
     });
 
     it("should leave a pending run retry unclaimed when already stopping", async () => {
@@ -2194,6 +2194,29 @@ describe("JobRunner#stop", () => {
 
       expect(await claimRunRetry(redis, "runner", j, logger, undefined, AbortSignal.abort())).to.be.false;
       expect(await redis.exists(`${j.name}:run-retry`)).to.eq(1);
+    });
+
+    it("should put back a last attempt claimed just before stopping, for another replica to run", async () => {
+      const j = queryJob({ retry: { max_attempts: 3, backoff: ["1h"], jitter: 0 } });
+      const scheduledAt = Date.now() - 1000;
+      await redis.hset(`${j.name}:run-retry`, { attempt: 3, due: Date.now() - 1, scheduled_at: scheduledAt });
+      const stopping = new AbortController();
+      const evaluate = redis.eval.bind(redis) as (...args: any[]) => Promise<any>;
+      const claim = sinon.stub(redis, "eval").callsFake((async (...args: any[]) => {
+        const claimed = await evaluate(...args);
+        stopping.abort();
+        return claimed;
+      }) as any);
+
+      await claimRunRetry(redis, "runner", j, logger, undefined, stopping.signal).catch(() => {});
+      claim.restore();
+      const query = j.query as sinon.SinonStub;
+      expect(query.callCount).to.eq(0);
+
+      expect(await claimRunRetry(redis, "other", j, logger)).to.be.true;
+      expect(query.callCount).to.eq(1);
+      expect(query.firstCall.args[0]).to.include({ attempt: 3 });
+      expect(query.firstCall.args[0].scheduled_at.getTime()).to.eq(scheduledAt);
     });
   });
 });
